@@ -1,0 +1,184 @@
+"""Telefon für Hans: Twilio-Nummer + Gemini Live.
+
+- Hans ruft im Auftrag an (call_phone) und berichtet danach im WhatsApp-Chat.
+- Familienmitglieder (HANS_ALLOWLIST) können Hans anrufen und mit ihm sprechen.
+Im Gespräch hat Hans dieselben Tools wie in WhatsApp (Kalender, Notizen, …).
+
+Benötigt in .env:
+  TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN
+  TWILIO_NUMBER     Twilio-Nummer (raus + rein) oder bei Twilio bestätigte eigene Nummer
+                    („Verified Caller ID“, dann nur ausgehende Anrufe)
+  HANS_PUBLIC_URL   öffentliche https-Adresse, die auf HANS_CALLS_PORT zeigt (z. B. Cloudflare Tunnel)
+Optional: HANS_CALLS_PORT (8780), HANS_CALLS_MODEL, HANS_CALLS_MAX_MINUTES (10),
+          HANS_CALLS_MAX_PER_DAY (10), HANS_CALLS_ON_BEHALF_OF (Michi)
+
+Nur mit Twilio-Nummer – Webhook in der Twilio-Konsole (Nummer → Voice → „A call comes in“):
+  POST  {HANS_PUBLIC_URL}/calls/incoming
+Testen:  uv run python -m agentic_hans.tools.calls check
+"""
+
+import asyncio
+import logging
+import os
+import re
+import secrets
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Awaitable, Callable, Literal
+
+from langchain_core.runnables import RunnableConfig
+
+from agentic_hans.config import DATA_DIR, TZ
+
+log = logging.getLogger("hans.calls")
+
+NAME = "Telefon"
+PORT = int(os.getenv("HANS_CALLS_PORT", "8780"))
+MODEL = os.getenv("HANS_CALLS_MODEL", "gemini-3.1-flash-live-preview")
+VOICE = os.getenv("HANS_TTS_VOICE", "Charon")
+MAX_MINUTES = int(os.getenv("HANS_CALLS_MAX_MINUTES", "10"))
+MAX_PER_DAY = int(os.getenv("HANS_CALLS_MAX_PER_DAY", "10"))
+ON_BEHALF_OF = os.getenv("HANS_CALLS_ON_BEHALF_OF", "Michi")
+CALLS_DIR = DATA_DIR / "calls"
+# Sonderrufnummern (teuer) und Service-/Notrufnummern (11x) sperren
+BLOCKED_PREFIXES = ("+49900", "+49137", "+49138", "+49118", "+4911", "+49190")
+
+# vom WhatsApp-Gateway gesetzt: report(chat_id, text, call_id) schickt den Bericht und trägt
+# get_call_result(call_id) samt Ergebnis ins Gedächtnis des Chats ein
+report: Callable[[str, str, str | None], Awaitable[None]] | None = None
+
+
+@dataclass
+class CallSession:
+    direction: Literal["outbound", "inbound"]
+    number: str
+    task: str = ""
+    details: str = ""
+    chat_id: str | None = None  # wohin der Bericht geht
+    sid: str | None = None
+    transcript: list[str] = field(default_factory=list)
+    started: datetime = field(default_factory=lambda: datetime.now(TZ))
+
+
+# Einmalschlüssel → Gespräch; der Medienstrom muss den Schlüssel mitbringen
+pending: dict[str, CallSession] = {}
+_recent_calls: deque[float] = deque()
+
+
+def _env() -> tuple[str | None, str | None, str | None, str | None]:
+    return (os.getenv("TWILIO_ACCOUNT_SID"), os.getenv("TWILIO_AUTH_TOKEN"),
+            os.getenv("TWILIO_NUMBER"), os.getenv("HANS_PUBLIC_URL", "").rstrip("/") or None)
+
+
+def available() -> bool:
+    return all(_env())
+
+
+def public_url(path: str, scheme: str = "https") -> str:
+    base = _env()[3]
+    return re.sub(r"^https?", scheme, base) + path
+
+
+def normalize(number: str) -> str:
+    """Deutsche Schreibweisen → E.164 (+49…)."""
+    n = re.sub(r"[^\d+]", "", number)
+    if n.startswith("00"):
+        n = "+" + n[2:]
+    elif n.startswith("0"):
+        n = "+49" + n[1:]
+    elif not n.startswith("+"):
+        n = "+" + n
+    if not re.fullmatch(r"\+\d{7,15}", n):
+        raise ValueError(f"Ungültige Telefonnummer: {number!r}")
+    if n.startswith(BLOCKED_PREFIXES):
+        raise ValueError(f"{n} ist eine Sonder- oder Servicenummer – dort rufe ich nicht an.")
+    return n
+
+
+def new_session(session: CallSession) -> str:
+    key = secrets.token_urlsafe(24)
+    pending[key] = session
+    return key
+
+
+def stream_twiml(key: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?><Response><Connect>'
+        f'<Stream url="{public_url("/calls/stream", "wss")}"><Parameter name="key" value="{key}"/></Stream>'
+        "</Connect></Response>"
+    )
+
+
+def twilio_client():
+    from twilio.rest import Client
+
+    sid, token, _, _ = _env()
+    return Client(sid, token)
+
+
+def _rate_limited() -> bool:
+    now = time.time()
+    while _recent_calls and now - _recent_calls[0] > 86400:
+        _recent_calls.popleft()
+    return len(_recent_calls) >= MAX_PER_DAY
+
+
+async def call_phone(number: str, task: str, details: str, config: RunnableConfig) -> str:
+    """Ruft eine Telefonnummer an und führt das Gespräch selbstständig (z. B. Termin vereinbaren,
+    reservieren, nachfragen). Kehrt sofort zurück; das Ergebnis kommt nach dem Gespräch als eigene Nachricht.
+    Nur aufrufen, nachdem der Nutzer Nummer und Auftrag ausdrücklich bestätigt hat.
+
+    Args:
+        number: Telefonnummer, z. B. "07071 123456" oder "+49 7071 123456".
+        task: Der Auftrag in einem Satz, z. B. "Zahnarzttermin für Joris zur Kontrolle vereinbaren".
+        details: Alles, was am Telefon gebraucht wird: Namen, Geburtsdatum, Versicherung, Wunschzeiten,
+            Personenzahl, was auf keinen Fall zugesagt werden darf usw. Leer lassen, wenn nichts weiter.
+    """
+    try:
+        to = normalize(number)
+    except ValueError as e:
+        return str(e)
+    if _rate_limited():
+        return f"Tageslimit von {MAX_PER_DAY} Anrufen erreicht."
+    session = CallSession("outbound", to, task, details, chat_id=config["configurable"].get("thread_id"))
+    key = new_session(session)
+    try:
+        call = await asyncio.to_thread(
+            twilio_client().calls.create,
+            to=to, from_=_env()[2], twiml=stream_twiml(key), time_limit=MAX_MINUTES * 60,
+            status_callback=public_url("/calls/status"), status_callback_event=["completed"],
+        )
+    except Exception as e:
+        pending.pop(key, None)
+        log.error("Anruf an %s fehlgeschlagen: %s", to, e)
+        return f"Anruf konnte nicht gestartet werden: {str(e)[:200]}"
+    session.sid = call.sid
+    _recent_calls.append(time.time())
+    log.info("Anruf an %s gestartet (%s): %s", to, call.sid, task)
+    return (f"Anruf an {to} läuft (call_id: {call.sid}). "
+            "Das Ergebnis kommt nach dem Gespräch automatisch per get_call_result.")
+
+
+def transcript_path(session: CallSession) -> Path:
+    return CALLS_DIR / f"{session.started:%Y%m%d-%H%M%S}-{session.direction}-{session.sid or 'ohne-id'}.md"
+
+
+def get_call_result(call_id: str | None = None) -> str:
+    """Liest Ergebnis und Mitschrift eines Telefonats, das du geführt hast.
+
+    Args:
+        call_id: call_id aus call_phone. Leer = die letzten Telefonate (nur Kopfzeilen).
+    """
+    if not CALLS_DIR.is_dir():
+        return "Noch keine Telefonate."
+    if call_id:
+        match = sorted(CALLS_DIR.glob(f"*-{call_id}.md"))
+        return match[-1].read_text() if match else f"Kein Telefonat mit call_id {call_id!r}."
+    latest = sorted(CALLS_DIR.glob("*.md"))[-10:]
+    return "\n".join(p.read_text().split("\n", 4)[0] + f" (call_id: {p.stem.rsplit('-', 1)[-1]})" for p in latest)
+
+
+TOOLS = [call_phone, get_call_result]

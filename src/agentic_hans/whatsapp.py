@@ -20,6 +20,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.errors import GraphRecursionError
 from neonize.aioze.client import NewAClient
@@ -29,6 +30,7 @@ from neonize.utils.enum import ChatPresence, ChatPresenceMedia, MediaType
 
 from agentic_hans import graph as hans_graph, tts
 from agentic_hans.config import DATA_DIR
+from agentic_hans.tools import calls
 
 MEDIA_DIR = DATA_DIR / "media"
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -51,6 +53,7 @@ log = logging.getLogger("hans")
 client = NewAClient(str(DATA_DIR / "whatsapp.sqlite3"))
 agent = None  # wird in main() mit Checkpointer gebaut
 memory: AsyncSqliteSaver | None = None
+chats: dict[str, object] = {}  # chat_id → JID, damit Hans auch von sich aus schreiben kann (z. B. Anrufberichte)
 
 
 @dataclass
@@ -223,6 +226,7 @@ async def on_message(c: NewAClient, ev: MessageEv) -> None:
     # Gruppen vorerst ignorieren, nur Direktchats mit Allowlist
     if src.IsGroup or not is_allowed(ev):
         return
+    chats[src.Chat.User] = src.Chat
 
     try:
         inc = await parse(c, ev)
@@ -236,6 +240,27 @@ async def on_message(c: NewAClient, ev: MessageEv) -> None:
         await send_reply(c, ev, f"⚠️ Da ging was schief: {type(e).__name__}")
 
 
+async def report(chat_id: str, text: str, call_id: str | None = None) -> None:
+    """Nachricht ohne vorherige Frage senden (z. B. Anrufbericht) und ins Gedächtnis des Chats schreiben."""
+    jid = chats.get(chat_id)
+    if jid is None:
+        log.warning("Bericht für unbekannten Chat %s verworfen: %s", chat_id, text[:100])
+        return
+    if allowed_to_send(chat_id):
+        await client.send_message(jid, text)
+    messages: list = [AIMessage(text)]
+    if call_id:
+        # als echter Tool-Aufruf eintragen, damit Hans weiß, woher das Ergebnis stammt
+        # (eine Nachricht ohne Quelle hält er sonst für erfunden)
+        tool_id = f"result_{call_id}"
+        messages = [
+            AIMessage("", tool_calls=[{"name": "get_call_result", "args": {"call_id": call_id}, "id": tool_id}]),
+            ToolMessage(calls.get_call_result(call_id), tool_call_id=tool_id),
+            *messages,
+        ]
+    await agent.aupdate_state({"configurable": {"thread_id": chat_id}}, {"messages": messages}, as_node="agent")
+
+
 async def main() -> None:
     global agent, memory
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -243,5 +268,10 @@ async def main() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
     async with AsyncSqliteSaver.from_conn_string(str(DATA_DIR / "memory.sqlite3")) as memory:
         agent = hans_graph.build(memory)
+        if calls.available():
+            from agentic_hans.tools.calls import server as call_server
+
+            calls.report = report
+            await call_server.start()
         await client.connect()
         await client.idle()

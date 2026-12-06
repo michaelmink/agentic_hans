@@ -342,6 +342,56 @@ def delete_event(event_id: str) -> str:
     return f"Termin {event_id} gelöscht."
 
 
+def check_availability(start_date: str, end_date: str, calendar_names: list[str]) -> str:
+    """Zeigt, wann die genannten Personen belegt sind – nur Zeiten, keine Inhalte.
+
+    Args:
+        start_date: Erster Tag im Format YYYY-MM-DD (inklusive).
+        end_date: Letzter Tag im Format YYYY-MM-DD (inklusive).
+        calendar_names: Kalender der Betroffenen, z. B. ["Joris", "Michi"].
+    """
+    cals = calendars()
+    wanted = {n.lower() for n in calendar_names}
+    selected = [i for n, i in cals.items() if n.lower() in wanted]
+    if not selected:
+        return f"Unbekannter Kalender. Verfügbar: {', '.join(n for n in cals if n.lower() not in HIDDEN)}"
+    first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    t_min = datetime.combine(first, time.min, TZ).isoformat()
+    t_max = datetime.combine(last, time.max, TZ).isoformat()
+    busy: dict[date, list[tuple[datetime, datetime]]] = {}
+    all_day: set[date] = set()
+    for cal_id in selected:
+        for ev in _fetch(cal_id, t_min, t_max):
+            if ev.get("transparency") == "transparent":  # als „frei“ markiert
+                continue
+            if "dateTime" in ev["start"]:
+                b = datetime.fromisoformat(ev["start"]["dateTime"]).astimezone(TZ)
+                e = datetime.fromisoformat(ev["end"]["dateTime"]).astimezone(TZ)
+                busy.setdefault(b.date(), []).append((b, e))
+            else:
+                d, end = date.fromisoformat(ev["start"]["date"]), date.fromisoformat(ev["end"]["date"])
+                while d < end:
+                    all_day.add(d)
+                    d += timedelta(days=1)
+    lines, d = [], first
+    while d <= last:
+        label = f"{WEEKDAYS[d.weekday()]}, {d:%d.%m.}"
+        if d in all_day:
+            lines.append(f"{label}: ganztägig belegt")
+        elif slots := sorted(busy.get(d, [])):
+            merged: list[list[datetime]] = []
+            for b, e in slots:
+                if merged and b <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], e)
+                else:
+                    merged.append([b, e])
+            lines.append(f"{label}: belegt " + ", ".join(f"{b:%H:%M}–{e:%H:%M}" for b, e in merged))
+        else:
+            lines.append(f"{label}: frei")
+        d += timedelta(days=1)
+    return "\n".join(lines)
+
+
 # ausgeblendete Kalender im Tool-Docstring nennen, damit das Modell sie gezielt anfragen kann
 list_events.__doc__ = list_events.__doc__.replace("{hidden}", ", ".join(sorted(HIDDEN)) or "keine")
 

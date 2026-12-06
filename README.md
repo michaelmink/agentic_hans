@@ -91,7 +91,25 @@ src/agentic_hans/
     notes/
       __init__.py      Notizbuch + Rezepte: Markdown-Dateien in data/notes/ (Obsidian-kompatibel)
       instructions.md  wann merken, ergänzen statt doppelt anlegen, Löschen nur nach Rückfrage
+    calls/
+      __init__.py      call_phone (Hans ruft im Auftrag an), get_call_result; Twilio-Konfiguration
+      server.py        aiohttp auf 127.0.0.1:8780: Twilio-Webhooks + Audio-Brücke zu Gemini Live
+      audio.py         μ-law 8 kHz ⇄ PCM 16/24 kHz
+      call_prompt.md   Verhalten am Telefon (vorstellen, Kalender prüfen, eintragen, auflegen)
+      instructions.md  WhatsApp-Seite: erst nachfragen, dann anrufen
 ```
+
+## Telefon einrichten
+
+1. **Twilio:** Konto anlegen, deutsche Nummer kaufen (Adressnachweis nötig), Account SID + Auth Token und Nummer
+   in die `.env` (`TWILIO_*`).
+2. **Cloudflare Tunnel:** `cloudflared` installieren, Tunnel mit einer (Sub-)Domain auf `http://localhost:8780`
+   anlegen und die Adresse als `HANS_PUBLIC_URL` eintragen.
+3. **Twilio-Nummer → Voice → „A call comes in“:** Webhook `POST {HANS_PUBLIC_URL}/calls/incoming`.
+4. Hans starten und prüfen: `uv run python -m agentic_hans.tools.calls check`
+
+Ausgehend ruft Hans nur nach ausdrücklicher Bestätigung im Chat an (max. 10 Anrufe/Tag, 10 min/Anruf);
+eingehend werden nur Nummern aus `HANS_ALLOWLIST` verbunden. Mitschriften liegen in `data/calls/`.
 
 **Neues Tool:** Ordner unter `tools/` anlegen mit `__init__.py` (`NAME`, `available()`, `TOOLS` –
 Funktionen mit Google-Docstring, daraus entsteht die Tool-Beschreibung fürs Modell) und
@@ -104,5 +122,6 @@ gefunden; ist `available()` falsch, fehlen Tool und Anweisungen im Prompt.
 |---|---|
 | `uv run agentic-hans` | Hans starten |
 | `uv run python -m agentic_hans.graph` | Graph als Mermaid-Diagramm ausgeben |
+| `uv run python -m agentic_hans.tools.calls check` | Telefon-Konfiguration (Twilio, Tunnel, Webhook) prüfen |
 | `uv run python -m agentic_hans.tools.notes [suche]` | Notizen auflisten bzw. durchsuchen |
 | `uv run python -m agentic_hans.tools.calendar auth` | Google-Login: gibt Link aus; danach `auth '<URL aus der Adressleiste>'` (`list`, `today`, `tomorrow`, `week` zum Testen) |
