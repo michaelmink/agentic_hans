@@ -12,4 +12,97 @@ HANS - Hilfsbereiter Autonomer Netzwerk-Sklave
 * add a personal Notizbuch (i.e. füge persönliche Notiz hinzu: ...), welche persistent gehalten wird. UseCase Beispiel: ich räume meine Mützen dorthin und kann später fragen wo die sind.
 * add a personal Rezeptebuch. UseCase Beispiel: "wie war das nochmal mit der Pizza und dem Lachs?"
 * add Adressen/Telefonnummern
-* 
+
+# Ablauf einer Nachricht
+
+```mermaid
+flowchart TD
+    U(["📱 Michi schreibt Hans<br/>Text · Sprachnachricht · Foto · PDF"]) --> WA["WhatsApp-Server"]
+    WA --> NZ["neonize: Hans als verknüpftes Gerät<br/>Sitzung in data/whatsapp.sqlite3"]
+
+    subgraph GW ["whatsapp.py – WhatsApp-Gateway"]
+        NZ --> OM["on_message()"]
+        OM --> F1{"eigene Nachricht<br/>oder Status?"}
+        F1 -- ja --> X1(["ignorieren"])
+        F1 -- nein --> F2{"Gruppe?"}
+        F2 -- ja --> X1
+        F2 -- nein --> F3{"Absender in<br/>HANS_ALLOWLIST?"}
+        F3 -- nein --> X2(["nur loggen"])
+        F3 -- ja --> PA["parse()<br/>Hüllen auspacken (unwrap)<br/>Medien → data/media/"]
+        PA --> HA["handle()"]
+        HA --> F4{"Text = /neu?"}
+        F4 -- ja --> RS["Gedächtnis des Chats löschen"]
+        F4 -- nein --> INV["graph.ainvoke()<br/>thread_id = chat_id"]
+    end
+
+    INV --> LOAD
+
+    subgraph LG ["graph.py – LangGraph"]
+        LOAD[("Checkpointer lädt Verlauf<br/>data/memory.sqlite3")] --> PP["preprocess"]
+        PP --> F5{"Medientyp?"}
+        F5 -- Audio --> STT["stt.py: Transkription<br/>HANS_TRANSCRIBE"]
+        F5 -- Bild / PDF --> MB["Medienblock anhängen"]
+        F5 -- nur Text --> HM
+        STT --> HM["HumanMessage in den Verlauf"]
+        MB --> HM
+        HM --> AG["agent<br/>hans.md + instructions.md der Tools<br/>+ Datum + letzte 30 Nachrichten"]
+        AG --> LLM["llm.py: HANS_MODEL<br/>bei Fehler → Ausweichmodell"]
+        LLM --> F6{"Tool-Aufruf?<br/>(tools_condition)"}
+        F6 -- ja --> TN["tools (ToolNode)<br/>list_events · *_note(s)"]
+        TN --> GC["tools/calendar → Google Calendar API<br/>alle lesen, Hans-Kalender schreiben"]
+        TN --> NT["tools/notes → data/notes/*.md"]
+        GC --> AG
+        NT --> AG
+        F6 -- nein --> SAVE[("Checkpointer speichert Verlauf")]
+    end
+
+    SAVE --> SR
+    RS --> SR
+
+    subgraph OUT ["whatsapp.py – Antwort"]
+        SR["send_reply()"] --> F7{"Sendebremse:<br/>max. 5 / Minute"}
+        F7 -- überschritten --> X3(["verwerfen + loggen"])
+        F7 -- ok --> TY["„schreibt…“ anzeigen<br/>1–2,5 s warten"]
+        TY --> F8{"Eingang war<br/>Sprachnachricht?"}
+        F8 -- nein --> RP["reply_message()"]
+        F8 -- ja --> VO["tts.py: Gemini TTS → Opus<br/>als Sprachnachricht<br/>(lange Antworten zusätzlich als Text)"]
+        VO --> RP
+    end
+
+    RP --> WA2["WhatsApp-Server"] --> U2(["📱 Antwort von Hans"])
+```
+
+## Aufbau
+
+```
+src/agentic_hans/
+  hans.md            übergeordneter System-Prompt: Persönlichkeit, WhatsApp-Format, Grundregeln
+  whatsapp.py        Gateway: Empfang, Filter, Medien speichern, Antwort senden
+  graph.py           LangGraph: preprocess → agent ⇄ tools, Gedächtnis pro Chat
+  llm.py             Modell aus HANS_MODEL (OpenAI / Anthropic / Gemini) inkl. Ausweichmodelle
+  stt.py             Sprachnachricht → Text, Anbieter aus HANS_TRANSCRIBE
+  tts.py             Antwort → Sprachnachricht (Gemini TTS → OGG/Opus), HANS_VOICE_REPLY / HANS_TTS_VOICE
+  config.py          .env laden, DATA_DIR, Zeitzone
+  semantic.py        semantische Suche für die Tools (kleines LLM, HANS_SEARCH_MODEL)
+  tools/
+    calendar/
+      __init__.py      NAME, available(), TOOLS (alle Kalender lesen, im Hans-Kalender anlegen/ändern/löschen)
+      instructions.md  Regeln für den Kalender, landen im System-Prompt
+    notes/
+      __init__.py      Notizbuch + Rezepte: Markdown-Dateien in data/notes/ (Obsidian-kompatibel)
+      instructions.md  wann merken, ergänzen statt doppelt anlegen, Löschen nur nach Rückfrage
+```
+
+**Neues Tool:** Ordner unter `tools/` anlegen mit `__init__.py` (`NAME`, `available()`, `TOOLS` –
+Funktionen mit Google-Docstring, daraus entsteht die Tool-Beschreibung fürs Modell) und
+`instructions.md` (wie Hans sich in diesem Bereich verhalten soll). Der Ordner wird automatisch
+gefunden; ist `available()` falsch, fehlen Tool und Anweisungen im Prompt.
+
+## Befehle
+
+| Befehl | Zweck |
+|---|---|
+| `uv run agentic-hans` | Hans starten |
+| `uv run python -m agentic_hans.graph` | Graph als Mermaid-Diagramm ausgeben |
+| `uv run python -m agentic_hans.tools.notes [suche]` | Notizen auflisten bzw. durchsuchen |
+| `uv run python -m agentic_hans.tools.calendar auth` | Google-Login: gibt Link aus; danach `auth '<URL aus der Adressleiste>'` (`list`, `today`, `tomorrow`, `week` zum Testen) |

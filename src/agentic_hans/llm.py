@@ -1,0 +1,43 @@
+"""LLM-Anbindung, anbieterunabhängig über LangChain.
+
+Konfiguration in .env:  HANS_MODEL=<anbieter>:<modell>[,<ausweichmodell>,...]
+  openai:gpt-6-luna                (OPENAI_API_KEY)
+  anthropic:claude-haiku-5-5       (ANTHROPIC_API_KEY)
+  google_genai:gemini-4-hydrogen   (GEMINI_API_KEY)
+Fällt ein Modell aus (Überlastung, kein Guthaben, …), wird das nächste probiert.
+"""
+
+import base64
+import logging
+import os
+
+from langchain.chat_models import init_chat_model
+from langchain_core.tools import BaseTool
+
+log = logging.getLogger("hans.llm")
+
+
+def model_specs() -> list[str]:
+    return [m.strip() for m in os.getenv("HANS_MODEL", "openai:gpt-6-luna").split(",") if m.strip()]
+
+
+def chat_model(tools: list[BaseTool]):
+    """Erstes Modell aus HANS_MODEL, die übrigen als automatische Ausweichmodelle."""
+    models = []
+    for spec in model_specs():
+        try:
+            # 2 Wiederholungen (mit Backoff) überbrücken kurze Überlastungen, bevor das Ausweichmodell übernimmt
+            m = init_chat_model(spec, max_retries=2, timeout=60)
+        except Exception as e:  # z. B. fehlender API-Key
+            log.warning("%s nicht nutzbar: %s", spec, str(e)[:150])
+            continue
+        models.append(m.bind_tools(tools) if tools else m)
+    if not models:
+        return None
+    return models[0].with_fallbacks(models[1:]) if len(models) > 1 else models[0]
+
+
+def media_block(data: bytes, mime: str) -> dict:
+    """Bild/PDF als LangChain-Standardblock – jeder Anbieter übersetzt das selbst."""
+    kind = "image" if mime.startswith("image/") else "file"
+    return {"type": kind, "base64": base64.b64encode(data).decode(), "mime_type": mime}

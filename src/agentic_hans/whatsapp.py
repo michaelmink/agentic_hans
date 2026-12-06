@@ -1,0 +1,247 @@
+"""Hans – WhatsApp-Gateway.
+
+Empfängt Text, Sprachnachrichten, Bilder und PDFs über neonize (WhatsApp Web,
+Hans als verknüpftes Gerät), speichert Medien und übergibt sie an den
+LangGraph-Agenten in graph.py. Gedächtnis pro Chat in data/memory.sqlite3,
+„/neu“ im Chat löscht es. Auf Sprachnachrichten antwortet Hans per Sprachnachricht
+(HANS_VOICE_REPLY, siehe tts.py).
+
+Start:  uv run agentic-hans
+Beim ersten Start erscheint ein QR-Code im Terminal → auf Hans' Handy unter
+WhatsApp → Verknüpfte Geräte → Gerät hinzufügen scannen.
+"""
+
+import asyncio
+import logging
+import os
+import random
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from pathlib import Path
+
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.errors import GraphRecursionError
+from neonize.aioze.client import NewAClient
+from neonize.aioze.events import ConnectedEv, MessageEv, PairStatusEv
+from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import AudioMessage
+from neonize.utils.enum import ChatPresence, ChatPresenceMedia, MediaType
+
+from agentic_hans import graph as hans_graph, tts
+from agentic_hans.config import DATA_DIR
+
+MEDIA_DIR = DATA_DIR / "media"
+MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+
+# Telefonnummern (ohne +) oder LIDs, kommagetrennt. Leer = Hans antwortet niemandem.
+ALLOWLIST = {
+    n.strip().lstrip("+").removeprefix("00")
+    for n in os.getenv("HANS_ALLOWLIST", "").split(",")
+    if n.strip()
+}
+MAX_SENDS_PER_MINUTE = int(os.getenv("HANS_MAX_SENDS_PER_MINUTE", "5"))
+MIME_TYPES = hans_graph.MIME_TYPES
+RESET_COMMANDS = {"/neu", "/reset"}
+# mirror = auf Sprachnachrichten per Sprache antworten, always = immer, off = nie
+VOICE_REPLY = os.getenv("HANS_VOICE_REPLY", "mirror")
+# längere Antworten (Listen, Termine) zusätzlich als Text, damit man Details nachlesen kann
+VOICE_ALSO_TEXT_FROM = int(os.getenv("HANS_VOICE_ALSO_TEXT_FROM", "300"))
+
+log = logging.getLogger("hans")
+client = NewAClient(str(DATA_DIR / "whatsapp.sqlite3"))
+agent = None  # wird in main() mit Checkpointer gebaut
+memory: AsyncSqliteSaver | None = None
+
+
+@dataclass
+class Incoming:
+    chat_id: str  # = LangGraph thread_id → eigenes Gedächtnis pro Chat
+    sender: str
+    text: str | None
+    media_path: Path | None = None
+    media_type: str | None = None  # "audio" | "image" | "pdf"
+    media_mime: str | None = None
+
+
+# --- Sendebremse: schützt vor Endlosschleifen und damit vor einem Bann ---
+_sent: dict[str, deque[float]] = defaultdict(deque)
+
+
+def allowed_to_send(chat_id: str) -> bool:
+    now, q = time.monotonic(), _sent[chat_id]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= MAX_SENDS_PER_MINUTE:
+        return False
+    q.append(now)
+    return True
+
+
+# --- Eingang ---
+def is_allowed(ev: MessageEv) -> bool:
+    src = ev.Info.MessageSource
+    # WhatsApp liefert den Absender teils als LID, teils als Telefonnummer – beides prüfen.
+    return bool({src.Sender.User, src.SenderAlt.User} & ALLOWLIST)
+
+
+WRAPPERS = ("ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2", "documentWithCaptionMessage")
+
+
+def unwrap(msg):
+    """Packt selbstlöschende, einmal-ansehbare und PDF-mit-Bildunterschrift-Nachrichten aus."""
+    for _ in range(3):
+        wrapper = next((w for w in WRAPPERS if msg.HasField(w)), None)
+        if not wrapper:
+            break
+        msg = getattr(msg, wrapper).message
+    return msg
+
+
+async def parse(c: NewAClient, ev: MessageEv) -> Incoming:
+    src, msg = ev.Info.MessageSource, unwrap(ev.Message)
+    log.info("Typ: %s", ", ".join(f.name for f, _ in msg.ListFields()) or "leer")
+    inc = Incoming(
+        chat_id=src.Chat.User,
+        sender=src.Sender.User,
+        text=msg.conversation or msg.extendedTextMessage.text or None,
+    )
+
+    if msg.HasField("audioMessage"):
+        media, inc.media_type, ext = msg.audioMessage, "audio", ".ogg"
+    elif msg.HasField("imageMessage"):
+        media, inc.media_type, ext = msg.imageMessage, "image", ".jpg"
+        inc.text = msg.imageMessage.caption or inc.text
+    elif msg.HasField("documentMessage") and msg.documentMessage.mimetype == "application/pdf":
+        media, inc.media_type, ext = msg.documentMessage, "pdf", ".pdf"
+        inc.text = msg.documentMessage.caption or inc.text
+    else:
+        return inc
+
+    # "audio/ogg; codecs=opus" → "audio/ogg"
+    inc.media_mime = media.mimetype.split(";")[0].strip() or MIME_TYPES[inc.media_type]
+    inc.media_path = MEDIA_DIR / f"{ev.Info.ID}{ext}"
+    inc.media_path.write_bytes(await c.download_any(msg))
+    log.info("%s gespeichert: %s (%d KB)", inc.media_type, inc.media_path, inc.media_path.stat().st_size // 1024)
+    return inc
+
+
+# --- Verarbeitung: LangGraph ---
+async def handle(inc: Incoming) -> str:
+    if (inc.text or "").strip().lower() in RESET_COMMANDS:
+        await memory.adelete_thread(inc.chat_id)
+        return "🧹 Gedächtnis gelöscht – wir fangen neu an."
+
+    state = {
+        "text": inc.text,
+        "media_path": str(inc.media_path) if inc.media_path else None,
+        "media_type": inc.media_type,
+        "media_mime": inc.media_mime,
+    }
+    # recursion_limit begrenzt die agent⇄tools-Runden
+    config = {"configurable": {"thread_id": inc.chat_id}, "recursion_limit": 12}
+    try:
+        result = await agent.ainvoke(state, config)
+    except GraphRecursionError:
+        return "😵 Ich habe mich verheddert – bitte formuliere die Frage nochmal anders."
+    return result["messages"][-1].text or "🤷 Dazu fällt mir nichts ein."
+
+
+# --- Ausgang ---
+async def _presence(c: NewAClient, ev: MessageEv, media: ChatPresenceMedia) -> None:
+    # kurz "schreibt…"/"nimmt auf…" anzeigen, wirkt natürlicher als Sofortantworten
+    await c.send_chat_presence(ev.Info.MessageSource.Chat, ChatPresence.CHAT_PRESENCE_COMPOSING, media)
+    await asyncio.sleep(random.uniform(1.0, 2.5))
+
+
+async def send_reply(c: NewAClient, ev: MessageEv, text: str) -> None:
+    if not allowed_to_send(ev.Info.MessageSource.Chat.User):
+        log.warning("Sendebremse aktiv für %s – Antwort verworfen", ev.Info.MessageSource.Chat.User)
+        return
+    await _presence(c, ev, ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT)
+    await c.reply_message(text, ev)
+
+
+async def send_voice_reply(c: NewAClient, ev: MessageEv, text: str) -> None:
+    """Antwort als Sprachnachricht; lange Antworten zusätzlich als Text, bei TTS-Fehler nur Text."""
+    try:
+        voice = await tts.synthesize(text)
+    except Exception as e:
+        log.warning("Sprachausgabe fehlgeschlagen, antworte per Text: %s: %s", type(e).__name__, str(e)[:200])
+        await send_reply(c, ev, text)
+        return
+    if not allowed_to_send(ev.Info.MessageSource.Chat.User):
+        log.warning("Sendebremse aktiv für %s – Antwort verworfen", ev.Info.MessageSource.Chat.User)
+        return
+    await _presence(c, ev, ChatPresenceMedia.CHAT_PRESENCE_MEDIA_AUDIO)
+    upload = await c.upload(voice.ogg, MediaType.MediaAudio)
+    await c.reply_message(
+        AudioMessage(
+            URL=upload.url, directPath=upload.DirectPath, mediaKey=upload.MediaKey,
+            fileEncSHA256=upload.FileEncSHA256, fileSHA256=upload.FileSHA256, fileLength=upload.FileLength,
+            # genau dieser MIME-Typ + PTT, sonst zeigt WhatsApp eine Audiodatei statt einer Sprachnachricht
+            mimetype="audio/ogg; codecs=opus", PTT=True, seconds=voice.seconds, waveform=voice.waveform,
+        ),
+        ev,
+    )
+    log.info("Sprachnachricht gesendet (%d s)", voice.seconds)
+    if len(text) >= VOICE_ALSO_TEXT_FROM:
+        await send_reply(c, ev, text)
+
+
+def wants_voice(inc: Incoming) -> bool:
+    if (inc.text or "").strip().lower() in RESET_COMMANDS:
+        return False
+    return VOICE_REPLY == "always" or (VOICE_REPLY == "mirror" and inc.media_type == "audio")
+
+
+# --- Events ---
+@client.event(ConnectedEv)
+async def on_connected(_: NewAClient, __: ConnectedEv) -> None:
+    log.info("✅ mit WhatsApp verbunden")
+    if not ALLOWLIST:
+        log.warning("HANS_ALLOWLIST ist leer – Hans antwortet niemandem, loggt aber Absender")
+
+
+@client.event(PairStatusEv)
+async def on_paired(_: NewAClient, ev: PairStatusEv) -> None:
+    log.info("gekoppelt als %s", ev.ID.User)
+
+
+@client.event(MessageEv)
+async def on_message(c: NewAClient, ev: MessageEv) -> None:
+    src = ev.Info.MessageSource
+    if src.IsFromMe or src.Chat.Server == "broadcast":
+        return
+
+    log.info(
+        "Nachricht von %s (alt: %s) in %s%s",
+        src.Sender.User,
+        src.SenderAlt.User or "-",
+        src.Chat.User,
+        " [Gruppe]" if src.IsGroup else "",
+    )
+    # Gruppen vorerst ignorieren, nur Direktchats mit Allowlist
+    if src.IsGroup or not is_allowed(ev):
+        return
+
+    try:
+        inc = await parse(c, ev)
+        answer = await handle(inc)
+        if wants_voice(inc):
+            await send_voice_reply(c, ev, answer)
+        else:
+            await send_reply(c, ev, answer)
+    except Exception as e:
+        log.exception("Fehler bei Nachricht %s", ev.Info.ID)
+        await send_reply(c, ev, f"⚠️ Da ging was schief: {type(e).__name__}")
+
+
+async def main() -> None:
+    global agent, memory
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    for noisy in ("httpx", "httpx2", "google_genai", "openai", "anthropic"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    async with AsyncSqliteSaver.from_conn_string(str(DATA_DIR / "memory.sqlite3")) as memory:
+        agent = hans_graph.build(memory)
+        await client.connect()
+        await client.idle()

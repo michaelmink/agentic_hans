@@ -1,0 +1,348 @@
+"""Google Calendar für Hans: alle Familienkalender lesen, im eigenen Kalender (HANS_CALENDAR_WRITABLE)
+Termine anlegen, ändern und löschen.
+
+Einmalige Anmeldung:   uv run python -m agentic_hans.tools.calendar auth  (zweistufig, siehe authorize)
+Kalender auflisten:    uv run python -m agentic_hans.tools.calendar list
+Termine testen:        uv run python -m agentic_hans.tools.calendar today
+
+Benötigt in .env GOOGLE_CLIENT_ID und GOOGLE_CLIENT_SECRET (OAuth-Client
+„Desktop app“ aus der Google Cloud Console). `auth` schreibt GOOGLE_REFRESH_TOKEN
+in die .env; daraus holt Hans sich bei Bedarf selbst neue Zugriffstoken.
+"""
+
+import json
+import logging
+import os
+from datetime import date, datetime, time, timedelta
+from functools import cache
+from urllib.parse import parse_qs, urlparse
+
+from dotenv import set_key
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+
+from agentic_hans import semantic
+from agentic_hans.config import DATA_DIR, ENV_FILE, TZ, WEEKDAYS
+
+log = logging.getLogger("hans.calendar")
+
+NAME = "Kalender"
+SCOPES = [
+    "https://www.googleapis.com/auth/calendar.readonly",  # Kalenderliste + alle Termine lesen
+    "https://www.googleapis.com/auth/calendar.events",    # Termine schreiben (im Code auf WRITABLE beschränkt)
+]
+TOKEN_URI = "https://oauth2.googleapis.com/token"
+REDIRECT_URI = "http://localhost:8765/"
+PENDING = DATA_DIR / ".google_auth_pending.json"
+
+# Optionale Anzeigenamen: HANS_CALENDAR_ALIASES=kalender-id=Name,andere-id=Name
+ALIASES = dict(
+    pair.split("=", 1) for pair in os.getenv("HANS_CALENDAR_ALIASES", "").split(",") if "=" in pair
+)
+# Kalender (Anzeigenamen), die nur auf ausdrückliche Nachfrage abgefragt werden
+HIDDEN = {n.strip().lower() for n in os.getenv("HANS_CALENDAR_HIDDEN", "").split(",") if n.strip()}
+# einziger Kalender (Anzeigename), in den Hans schreiben darf
+WRITABLE = os.getenv("HANS_CALENDAR_WRITABLE", "Hans")
+
+
+def _client() -> tuple[str | None, str | None]:
+    return os.getenv("GOOGLE_CLIENT_ID"), os.getenv("GOOGLE_CLIENT_SECRET")
+
+
+def available() -> bool:
+    return all(_client()) and bool(os.getenv("GOOGLE_REFRESH_TOKEN"))
+
+
+def _flow(**kwargs) -> InstalledAppFlow:
+    client_id, client_secret = _client()
+    if not (client_id and client_secret):
+        raise SystemExit("GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET fehlen in der .env.")
+    flow = InstalledAppFlow.from_client_config(
+        {"installed": {
+            "client_id": client_id, "client_secret": client_secret, "token_uri": TOKEN_URI,
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth", "redirect_uris": ["http://localhost"],
+        }},
+        SCOPES, **kwargs,
+    )
+    flow.redirect_uri = REDIRECT_URI
+    return flow
+
+
+def authorize(redirect_url: str | None = None) -> None:
+    """Zweistufiger Login ohne lokalen Server (klappt auch über SSH/VS Code Remote).
+
+    1. `auth`        → Login-Link ausgeben, Zwischenstand in data/ merken
+    2. `auth <URL>`  → die URL aus der Adressleiste nach dem Login (Seite lädt nicht – egal) eintauschen
+    """
+    if redirect_url is None:
+        flow = _flow(autogenerate_code_verifier=True)
+        # prompt=consent: Google liefert nur dann sicher einen (neuen) Refresh-Token
+        url, state = flow.authorization_url(access_type="offline", prompt="consent")
+        PENDING.parent.mkdir(parents=True, exist_ok=True)
+        PENDING.write_text(json.dumps({"state": state, "verifier": flow.code_verifier}))
+        PENDING.chmod(0o600)
+        print(f"1. Öffnen und mit Hans' Google-Konto anmelden:\n\n{url}\n")
+        print("2. Danach lädt localhost:8765 nicht – das ist ok. Die komplette URL aus der Adressleiste kopieren und:")
+        print("   uv run python -m agentic_hans.tools.calendar auth '<URL>'")
+        return
+
+    if not PENDING.exists():
+        raise SystemExit("Kein laufender Login – zuerst `auth` ohne URL ausführen.")
+    pending = json.loads(PENDING.read_text())
+    params = parse_qs(urlparse(redirect_url.strip()).query)
+    if "error" in params:
+        raise SystemExit(f"Google meldet: {params['error'][0]}")
+    if params.get("state", [None])[0] != pending["state"]:
+        raise SystemExit("URL passt nicht zum aktuellen Login – `auth` neu starten.")
+    flow = _flow(code_verifier=pending["verifier"])
+    flow.fetch_token(code=params["code"][0])
+    PENDING.unlink()
+    creds = flow.credentials
+    set_key(ENV_FILE, "GOOGLE_REFRESH_TOKEN", creds.refresh_token, quote_mode="never")
+    print(f"✅ GOOGLE_REFRESH_TOKEN in {ENV_FILE} gespeichert (Rechte: {', '.join(creds.granted_scopes or SCOPES)})")
+
+
+@cache
+def _service():
+    client_id, client_secret = _client()
+    refresh_token = os.getenv("GOOGLE_REFRESH_TOKEN")
+    if not (client_id and client_secret and refresh_token):
+        raise RuntimeError("Google-Login fehlt – einmalig `uv run python -m agentic_hans.tools.calendar auth` ausführen.")
+    # ohne Zugriffstoken gestartet; google-auth holt sich vor der ersten Anfrage selbst eins
+    creds = Credentials(None, refresh_token=refresh_token, token_uri=TOKEN_URI,
+                        client_id=client_id, client_secret=client_secret)
+    return build("calendar", "v3", credentials=creds, cache_discovery=False)
+
+
+@cache
+def calendars() -> dict[str, str]:
+    """Anzeigename → Kalender-ID für alle Kalender, die das Konto sieht."""
+    items = _service().calendarList().list().execute().get("items", [])
+    return {ALIASES.get(c["id"], c.get("summaryOverride") or c["summary"]): c["id"] for c in items}
+
+
+def _format(name: str, ev: dict) -> tuple[str, str]:
+    start = ev["start"].get("dateTime") or ev["start"]["date"]
+    if "T" in start:
+        dt = datetime.fromisoformat(start).astimezone(TZ)
+        end = datetime.fromisoformat(ev["end"]["dateTime"]).astimezone(TZ)
+        when = f"{dt:%H:%M}–{end:%H:%M} Uhr"
+    else:
+        dt = datetime.fromisoformat(start)
+        when = "ganztägig"
+    line = f"{name}: {WEEKDAYS[dt.weekday()]}, {dt:%d.%m.%Y} – {when} {_title(ev)}"
+    if loc := ev.get("location"):
+        line += f" ({loc})"
+    if name == WRITABLE:
+        line += f" [id: {ev['id']}]"
+    return dt.strftime("%Y%m%d%H%M"), line
+
+
+def _title(ev: dict) -> str:
+    return ev.get("summary", "(ohne Titel)")
+
+
+def _fetch(cal_id: str, t_min: str, t_max: str) -> list[dict]:
+    events = _service().events()
+    req = events.list(calendarId=cal_id, timeMin=t_min, timeMax=t_max, singleEvents=True, maxResults=2500)
+    items = []
+    while req is not None:
+        resp = req.execute()
+        items += resp.get("items", [])
+        req = events.list_next(req, resp)
+    return items
+
+
+def _matches(search: str, tagged: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
+    """Exakte Treffer (Titel, Ort, Beschreibung) plus inhaltlich ähnliche Termine."""
+    def key(name: str, ev: dict) -> str:
+        return f"{name}: {_title(ev)}"
+
+    needle = search.lower()
+    exact = {
+        id(ev) for _, ev in tagged
+        if needle in " ".join((_title(ev), ev.get("location", ""), ev.get("description", ""))).lower()
+    }
+    try:
+        similar = semantic.select(
+            search, sorted({key(n, ev) for n, ev in tagged}),
+            what="Kalendereinträge (Format „Kalender: Titel“)",
+            hint="Nennt die Anfrage eine Person, zählt deren Kalender.",
+        )
+    except Exception as e:
+        log.warning("Semantische Suche fehlgeschlagen, nur exakte Treffer: %s", str(e)[:200])
+        similar = set()
+    log.info("Suche %r: %d exakt, %d Einträge semantisch", search, len(exact), len(similar))
+    return [(n, ev) for n, ev in tagged if id(ev) in exact or key(n, ev) in similar]
+
+
+def list_events(
+    start_date: str, end_date: str, calendar_names: list[str] | None = None, search: str | None = None
+) -> str:
+    """Listet Termine aus den Google-Kalendern der Familie.
+
+    Args:
+        start_date: Erster Tag im Format YYYY-MM-DD (inklusive).
+        end_date: Letzter Tag im Format YYYY-MM-DD (inklusive). Für einen einzelnen Tag gleich start_date.
+        calendar_names: Optional nur diese Kalender (Anzeigenamen, i. d. R. Personen wie "Janine").
+            Geht es um bestimmte Personen, deren Kalender hier angeben statt in search.
+            Leer = alle Kalender außer: {hidden}.
+        search: Optionale Suche nach Inhalt, z. B. "Zahnarzt" oder "Sport". Findet auch
+            inhaltlich ähnliche Termine, nicht nur den exakten Wortlaut – also das Thema der Frage
+            sinngemäß übernehmen statt raten, wie der Termin genau heißt. Keine Personennamen.
+    """
+    cals = calendars()
+    wanted = {n.lower() for n in calendar_names or []}
+    selected = {
+        n: i for n, i in cals.items()
+        if n.lower() in wanted or (not wanted and n.lower() not in HIDDEN)
+    }
+    if not selected:
+        return f"Unbekannter Kalender. Verfügbar: {', '.join(cals)}"
+
+    t_min = datetime.combine(date.fromisoformat(start_date), time.min, TZ).isoformat()
+    t_max = datetime.combine(date.fromisoformat(end_date), time.max, TZ).isoformat()
+    tagged = [(name, ev) for name, cal_id in selected.items() for ev in _fetch(cal_id, t_min, t_max)]
+    if search:
+        tagged = _matches(search, tagged)
+        if not tagged:
+            return f"Keine Termine zu {search!r} im Zeitraum."
+    rows = [_format(name, ev) for name, ev in tagged]
+    return "\n".join(line for _, line in sorted(rows)) or "Keine Termine im Zeitraum."
+
+
+def _writable_id() -> str:
+    cal_id = calendars().get(WRITABLE)
+    if not cal_id:
+        raise ValueError(f"Kalender {WRITABLE!r} nicht gefunden (HANS_CALENDAR_WRITABLE prüfen).")
+    return cal_id
+
+
+def _when(value: str) -> dict:
+    """'YYYY-MM-DD' → ganztägig, 'YYYY-MM-DDTHH:MM' (oder mit Leerzeichen) → mit Uhrzeit."""
+    value = value.strip().replace(" ", "T")
+    if "T" not in value:
+        return {"date": date.fromisoformat(value).isoformat()}
+    dt = datetime.fromisoformat(value)
+    dt = dt.replace(tzinfo=TZ) if dt.tzinfo is None else dt.astimezone(TZ)
+    return {"dateTime": dt.isoformat(), "timeZone": str(TZ)}
+
+
+def _shift(when: dict, delta: timedelta) -> dict:
+    if "date" in when:
+        return {"date": (date.fromisoformat(when["date"]) + delta).isoformat()}
+    return {"dateTime": (datetime.fromisoformat(when["dateTime"]) + delta).isoformat(), "timeZone": str(TZ)}
+
+
+def _end(start: dict, end: str | None) -> dict:
+    if end is None:
+        return _shift(start, timedelta(days=1) if "date" in start else timedelta(hours=1))
+    e = _when(end)
+    # Google zählt das Ende ganztägiger Termine exklusiv; der Nutzer meint den letzten Tag inklusive
+    return _shift(e, timedelta(days=1)) if "date" in e else e
+
+
+def _api_error(e: HttpError) -> str:
+    if e.resp.status in (401, 403):
+        return ("Keine Schreibrechte für den Kalender – Google-Login mit "
+                "`uv run python -m agentic_hans.tools.calendar auth` erneuern.")
+    if e.resp.status in (404, 410):
+        return "Termin nicht gefunden – id per list_events nachschlagen."
+    return f"Google-Kalender-Fehler {e.resp.status}: {e.reason}"
+
+
+def _confirm(ev: dict) -> str:
+    _, line = _format(WRITABLE, ev)
+    return line
+
+
+def create_event(
+    title: str, start: str, end: str | None = None, location: str | None = None, description: str | None = None
+) -> str:
+    """Legt einen Termin im eigenen Kalender von Hans an.
+
+    Args:
+        title: Titel, z. B. "Zahnarzt Joris".
+        start: "YYYY-MM-DDTHH:MM" für einen Termin mit Uhrzeit, "YYYY-MM-DD" für ganztägig.
+        end: Ende im selben Format. Leer = 1 Stunde bzw. ein Tag. Bei ganztägig der letzte Tag (inklusive).
+        location: Optionaler Ort.
+        description: Optionale Notiz zum Termin.
+    """
+    body = {"summary": title, "start": _when(start)}
+    body["end"] = _end(body["start"], end)
+    if location:
+        body["location"] = location
+    if description:
+        body["description"] = description
+    try:
+        ev = _service().events().insert(calendarId=_writable_id(), body=body).execute()
+    except HttpError as e:
+        return _api_error(e)
+    log.info("Termin angelegt: %s", ev["id"])
+    return f"Angelegt: {_confirm(ev)}"
+
+
+def update_event(
+    event_id: str, title: str | None = None, start: str | None = None, end: str | None = None,
+    location: str | None = None, description: str | None = None,
+) -> str:
+    """Ändert einen Termin im Kalender von Hans. Die id steht bei list_events hinter jedem Hans-Termin.
+
+    Args:
+        event_id: id des Termins.
+        title: Optional neuer Titel.
+        start: Optional neuer Beginn ("YYYY-MM-DDTHH:MM" oder "YYYY-MM-DD"). Ohne end bleibt die Dauer gleich.
+        end: Optional neues Ende im selben Format (bei ganztägig der letzte Tag inklusive).
+        location: Optional neuer Ort ("" = Ort entfernen).
+        description: Optional neue Notiz ("" = Notiz entfernen).
+    """
+    cal_id = _writable_id()
+    events = _service().events()
+    try:
+        ev = events.get(calendarId=cal_id, eventId=event_id).execute()
+        patch: dict = {}
+        if title:
+            patch["summary"] = title
+        if start:
+            patch["start"] = _when(start)
+            if end is None:
+                old_start, old_end = (
+                    datetime.fromisoformat(ev[k].get("dateTime") or ev[k]["date"]) for k in ("start", "end")
+                )
+                same_kind = ("date" in patch["start"]) == ("date" in ev["start"])
+                patch["end"] = _shift(patch["start"], old_end - old_start) if same_kind else _end(patch["start"], None)
+        if end:
+            patch["end"] = _end(patch.get("start", ev["start"]), end)
+        if location is not None:
+            patch["location"] = location
+        if description is not None:
+            patch["description"] = description
+        if not patch:
+            return "Nichts zu ändern angegeben."
+        ev = events.patch(calendarId=cal_id, eventId=event_id, body=patch).execute()
+    except HttpError as e:
+        return _api_error(e)
+    log.info("Termin geändert: %s", event_id)
+    return f"Geändert: {_confirm(ev)}"
+
+
+def delete_event(event_id: str) -> str:
+    """Löscht einen Termin aus dem Kalender von Hans. Nur nach ausdrücklicher Bestätigung aufrufen.
+
+    Args:
+        event_id: id des Termins (aus list_events).
+    """
+    try:
+        _service().events().delete(calendarId=_writable_id(), eventId=event_id).execute()
+    except HttpError as e:
+        return _api_error(e)
+    log.info("Termin gelöscht: %s", event_id)
+    return f"Termin {event_id} gelöscht."
+
+
+# ausgeblendete Kalender im Tool-Docstring nennen, damit das Modell sie gezielt anfragen kann
+list_events.__doc__ = list_events.__doc__.replace("{hidden}", ", ".join(sorted(HIDDEN)) or "keine")
+
+TOOLS = [list_events, create_event, update_event, delete_event]
