@@ -29,7 +29,7 @@ from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import AudioMessage
 from neonize.utils.enum import ChatPresence, ChatPresenceMedia, MediaType
 from neonize.utils.jid import build_jid
 
-from agentic_hans import graph as hans_graph, maintenance, tts
+from agentic_hans import graph as hans_graph, maintenance, trace, tts
 from agentic_hans.config import DATA_DIR, FAMILY_PHONES, family_member
 from agentic_hans.tools import calls, messages as family_messages, reminders
 
@@ -45,6 +45,7 @@ ALLOWLIST = {
 MAX_SENDS_PER_MINUTE = int(os.getenv("HANS_MAX_SENDS_PER_MINUTE", "5"))
 MIME_TYPES = hans_graph.MIME_TYPES
 RESET_COMMANDS = {"/neu", "/reset"}
+THUMBS = {"👍": "up", "👍🏻": "up", "👍🏼": "up", "👍🏽": "up", "👎": "down", "👎🏻": "down", "👎🏼": "down", "👎🏽": "down"}
 # mirror = auf Sprachnachrichten per Sprache antworten, always = immer, off = nie
 VOICE_REPLY = os.getenv("HANS_VOICE_REPLY", "mirror")
 # längere Antworten (Listen, Termine) zusätzlich als Text, damit man Details nachlesen kann
@@ -146,7 +147,8 @@ async def handle(inc: Incoming) -> str:
         "sender_name": inc.sender_name,
     }
     # recursion_limit begrenzt die agent⇄tools-Runden
-    config = {"configurable": {"thread_id": inc.chat_id, "sender_name": inc.sender_name}, "recursion_limit": 12}
+    config = {"configurable": {"thread_id": inc.chat_id, "sender_name": inc.sender_name}, "recursion_limit": 12,
+              "callbacks": [trace.Callback()]}
     try:
         # nur den Endstand speichern, nicht jeden agent⇄tools-Zwischenschritt
         result = await agent.ainvoke(state, config, durability="exit")
@@ -236,16 +238,44 @@ async def on_message(c: NewAClient, ev: MessageEv) -> None:
     if name := family_member(src.Sender.User, src.SenderAlt.User):
         family_chats[name] = src.Chat.User
 
+    turn = None
     try:
         inc = await parse(c, ev)
+        if reply := study_command(inc):
+            await send_reply(c, ev, reply)
+            return
+        turn = trace.start(inc.media_type or "text", inc.sender_name, inc.chat_id, inc.text)
         answer = await handle(inc)
-        if wants_voice(inc):
+        voice = wants_voice(inc)
+        if voice:
             await send_voice_reply(c, ev, answer)
         else:
             await send_reply(c, ev, answer)
+        trace.finish(turn, answer, voice_reply=voice)
     except Exception as e:
         log.exception("Fehler bei Nachricht %s", ev.Info.ID)
+        if turn:
+            trace.error(f"{type(e).__name__}: {e}")
+            trace.finish(turn, None)
         await send_reply(c, ev, f"⚠️ Da ging was schief: {type(e).__name__}")
+
+
+def study_command(inc: Incoming) -> str | None:
+    """Feedback und Tagebuch für die Fallstudie – gehen nicht durchs Modell."""
+    text = (inc.text or "").strip()
+    if inc.media_type:
+        return None
+    if text in THUMBS:
+        trace.feedback(THUMBS[text], inc.sender_name, inc.chat_id)
+        return "Danke! 🙏"
+    for cmd, kind in (("/fb", "comment"), ("/tagebuch", "diary")):
+        if text.lower().startswith(cmd + " ") or text.lower() == cmd:
+            body = text[len(cmd):].strip()
+            if not body:
+                return f"Bitte so: {cmd} <dein Text>"
+            trace.feedback(kind, inc.sender_name, inc.chat_id, body)
+            return "📓 Notiert, danke!"
+    return None
 
 
 async def report(chat_id: str, text: str, call_id: str | None = None) -> None:

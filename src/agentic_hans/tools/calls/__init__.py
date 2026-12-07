@@ -60,6 +60,7 @@ class CallSession:
     details: str = ""
     chat_id: str | None = None  # wohin der Bericht geht
     family: str | None = None  # Name, wenn das Gegenüber zur Familie gehört (dann volle Tools)
+    first_audio_s: float | None = None  # Zeit bis zur ersten Silbe nach dem Abnehmen
     warmup: object | None = None  # server.Warmup: Gemini-Verbindung + Vorstellung, vorbereitet beim Klingeln
     sid: str | None = None
     transcript: list[str] = field(default_factory=list)

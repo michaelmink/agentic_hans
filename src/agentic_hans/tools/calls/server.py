@@ -23,7 +23,7 @@ from google import genai
 from google.genai import types
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agentic_hans import llm, tools as hans_tools, usage
+from agentic_hans import llm, tools as hans_tools, trace, usage
 from agentic_hans.config import TZ, WEEKDAYS, family_member
 from agentic_hans.tools import calls
 from agentic_hans.tools.calls import audio
@@ -384,6 +384,7 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
                         if part.inline_data and part.inline_data.data:
                             if not hans_speaking.is_set():
                                 hans_speaking.set()
+                                session.first_audio_s = session.first_audio_s or round(loop.time() - t_start, 2)
                                 log.info("Hans spricht nach %.1f s", loop.time() - t_start)
                             payload = base64.b64encode(audio.gemini_to_twilio(part.inline_data.data)).decode()
                             await send_twilio({"event": "media", "media": {"payload": payload}})
@@ -426,6 +427,7 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
         if lv.prepared:
             hans_speaking.set()
             intro_playing = True
+            session.first_audio_s = round(loop.time() - t_start, 2)
             log.info("Hans spricht nach %.1f s (vorbereitete Vorstellung, %.1f s schon fertig)",
                      loop.time() - t_start, len(lv.intro) / 8000)
             sent = 0
@@ -472,6 +474,15 @@ async def _finish(session: calls.CallSession, not_reached: str | None = None) ->
         transcript = "\n".join(session.transcript) or "(kein Gespräch)"
     path = calls.transcript_path(session)
     path.write_text(f"{header}\n## Mitschrift\n{transcript}\n")
+    turn = trace.Turn("call", session.family if session.direction == "inbound" else None, session.chat_id,
+                      ts=session.started.isoformat(timespec="seconds"), prompt_version=trace.PROMPT_VERSION,
+                      input=session.task if trace.CONTENT else None)
+    turn.tools = [{"name": line[1:line.index("]")]} for line in session.transcript if line.startswith("[")]
+    turn._t0 -= minutes * 60  # latency_s = Gesprächsdauer
+    trace.finish(turn, transcript if trace.CONTENT else None, direction=session.direction,
+                 counterpart="family" if session.family else "external", not_reached=not_reached,
+                 duration_min=round(minutes, 2), first_audio_s=session.first_audio_s,
+                 prepared_intro=bool(session.warmup))
     log.info("Anruf beendet (%s), Mitschrift: %s", not_reached or f"{minutes:.1f} min", path.name)
     if session.direction != "outbound":
         return

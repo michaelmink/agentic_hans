@@ -74,6 +74,9 @@ def record(purpose: str, model: str, tokens: dict[str, int]) -> None:
         "tokens": tokens,
         "usd": cost(model, tokens),
     }
+    from agentic_hans import trace
+
+    trace.note_model(entry["model"], entry["usd"])
     try:
         USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _lock, USAGE_FILE.open("a") as f:

@@ -174,7 +174,18 @@ def _text(r: dict, ev: dict) -> str:
 
 
 async def _notify(r: dict, ev: dict) -> None:
+    from agentic_hans import trace
+
     text = _text(r, ev)
+    turn = trace.start("reminder", None, input=r["title"])
+    try:
+        await _deliver(r, text)
+    finally:
+        trace.finish(turn, text, recipients=r["recipients"], channel=r["channel"],
+                     minutes_before=r["minutes_before"], fixed_time=bool(r.get("at")))
+
+
+async def _deliver(r: dict, text: str) -> None:
     for name in r["recipients"]:
         if r["channel"] == "anruf":
             from agentic_hans.tools import calls

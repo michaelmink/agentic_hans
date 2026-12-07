@@ -105,6 +105,14 @@ und Anweisungen im Prompt.
 
 Im Chat löscht **/neu** das Gedächtnis.
 
+## Forschung: Agent im Alltag
+
+Hans protokolliert jede Interaktion für eine Fallstudie (lokal in `data/research/`, nicht im Repo):
+
+- `turns.jsonl` – pro Nachricht/Erinnerung/Anruf: Eingabeart, Modelle, Einsprung des Ausweichmodells,
+  Tool-Aufrufe (Dauer, Fehler), Kosten, Latenz, Prompt- und Code-Version; Inhalte nur mit `HANS_TRACE_CONTENT=true`
+- `feedback.jsonl` – im Chat: **👍 / 👎** (zur letzten Antwort), **/fb** *text*, **/tagebuch** *text*
+
 ## Ideen
 
 - Mails lesen (Briefe/Fristen → Termin), Kontakte, Fotos an Notizen

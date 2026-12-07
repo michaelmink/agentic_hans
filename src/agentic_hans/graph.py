@@ -28,7 +28,7 @@ from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, Syst
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
-from agentic_hans import llm, stt, tools as hans_tools
+from agentic_hans import llm, stt, tools as hans_tools, trace
 from agentic_hans.config import TZ, WEEKDAYS
 
 log = logging.getLogger("hans.graph")
@@ -128,6 +128,8 @@ def build(checkpointer=None):
     skills = hans_tools.load()
     tools = [t for s in skills for t in s.tools]
     prompt = base_prompt(skills)
+    trace.PROMPT_VERSION = trace.prompt_version(prompt)
+    primary = llm.model_specs()[0].partition(":")[2] if llm.model_specs() else ""
     model = llm.chat_model(tools)
 
     async def agent(state: HansState) -> dict:
@@ -148,9 +150,13 @@ def build(checkpointer=None):
             )
         except Exception as e:
             log.error("Alle Modelle fehlgeschlagen: %s: %s", type(e).__name__, str(e)[:200])
+            trace.error(f"Alle Modelle fehlgeschlagen: {type(e).__name__}: {e}")
             return {"messages": [AIMessage("😵 Gerade ist kein Sprachmodell erreichbar (Guthaben/Überlastung?).")]}
 
-        log.info("Antwort von %s", reply.response_metadata.get("model_name", "?"))
+        model_name = reply.response_metadata.get("model_name") or ""
+        log.info("Antwort von %s", model_name or "?")
+        if (turn := trace.current.get()) and primary and model_name and not model_name.startswith(primary):
+            turn.fallback = True
         for call in reply.tool_calls:
             log.info("Tool %s(%s)", call["name"], call["args"])
         return {"messages": [reply]}
