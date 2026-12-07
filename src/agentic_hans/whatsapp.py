@@ -29,7 +29,7 @@ from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import AudioMessage
 from neonize.utils.enum import ChatPresence, ChatPresenceMedia, MediaType
 from neonize.utils.jid import build_jid
 
-from agentic_hans import graph as hans_graph, tts
+from agentic_hans import graph as hans_graph, maintenance, tts
 from agentic_hans.config import DATA_DIR, FAMILY_PHONES, family_member
 from agentic_hans.tools import calls, messages as family_messages, reminders
 
@@ -148,7 +148,8 @@ async def handle(inc: Incoming) -> str:
     # recursion_limit begrenzt die agent⇄tools-Runden
     config = {"configurable": {"thread_id": inc.chat_id, "sender_name": inc.sender_name}, "recursion_limit": 12}
     try:
-        result = await agent.ainvoke(state, config)
+        # nur den Endstand speichern, nicht jeden agent⇄tools-Zwischenschritt
+        result = await agent.ainvoke(state, config, durability="exit")
     except GraphRecursionError:
         return "😵 Ich habe mich verheddert – bitte formuliere die Frage nochmal anders."
     return result["messages"][-1].text or "🤷 Dazu fällt mir nichts ein."
@@ -299,6 +300,7 @@ async def main() -> None:
 
             calls.report = report
             await call_server.start()
+        asyncio.create_task(maintenance.run(agent))
         if reminders.available():
             asyncio.create_task(reminders.run())
         await client.connect()

@@ -84,6 +84,7 @@ src/agentic_hans/
   tts.py             Antwort → Sprachnachricht (Gemini TTS → OGG/Opus), HANS_VOICE_REPLY / HANS_TTS_VOICE
   config.py          .env laden, DATA_DIR, Zeitzone
   semantic.py        semantische Suche für die Tools (kleines LLM, HANS_SEARCH_MODEL)
+  maintenance.py     Gedächtnis aufräumen (Start + nachts), nächtliches Backup nach ~/hans-backups
   usage.py           zählt Tokens jedes Modellaufrufs → data/usage.jsonl, Preistabelle
   tools/
     calendar/
@@ -133,7 +134,10 @@ gefunden; ist `available()` falsch, fehlen Tool und Anweisungen im Prompt.
 
 | Befehl | Zweck |
 |---|---|
-| `uv run agentic-hans` | Hans starten |
+| `systemctl --user restart hans` | Hans neu starten (läuft als Dienst, siehe `deploy/hans.service`) |
+| `journalctl --user -u hans -f` | Logs live ansehen |
+| `uv run python -m agentic_hans.maintenance backup` | Backup jetzt anlegen |
+| `uv run agentic-hans` | Hans im Terminal starten (vorher Dienst stoppen) |
 | `uv run python -m agentic_hans.graph` | Graph als Mermaid-Diagramm ausgeben |
 | `uv run python -m agentic_hans.tools.calls check` | Telefon-Konfiguration (Twilio, Tunnel, Webhook) prüfen |
 | `uv run python -m agentic_hans.tools.costs [heute\|woche\|monat\|gesamt]` | Kostenübersicht |
