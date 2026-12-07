@@ -12,16 +12,19 @@ import contextlib
 import json
 import logging
 import os
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from aiohttp import WSMsgType, web
 from google import genai
 from google.genai import types
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agentic_hans import llm, tools as hans_tools
-from agentic_hans.config import TZ, WEEKDAYS
+from agentic_hans import llm, tools as hans_tools, usage
+from agentic_hans.config import TZ, WEEKDAYS, family_member
 from agentic_hans.tools import calls
 from agentic_hans.tools.calls import audio
 
@@ -29,7 +32,15 @@ log = logging.getLogger("hans.calls")
 
 HANS_MD = Path(__file__).parents[2] / "hans.md"
 CALL_MD = Path(__file__).with_name("call_prompt.md")
-SILENCE_BEFORE_INTRO = 5.0  # s – meldet sich beim ausgehenden Anruf niemand, stellt Hans sich vor
+# Ausgehender Anruf: Während es klingelt, verbindet sich Hans schon mit Gemini und lässt die Vorstellung
+# vorab als Audio erzeugen. Nach dem Abnehmen misst er die Lautstärke selbst und spielt sie ab, sobald das
+# Gegenüber kurz Luft holt (bzw. gar nichts sagt) – ohne erst auf Gemini zu warten.
+INTRO_AFTER_SILENCE = 1.0  # s ohne Ton nach dem Abnehmen
+INTRO_AFTER_HELLO = 0.4  # s Pause nach dem Gruß des Gegenübers
+WARMUP_TTL = 120  # s – so lange wartet die vorbereitete Verbindung aufs Abnehmen
+BARGE_IN_WINDOW, BARGE_IN_FRAMES = 30, 18  # ≥ 360 ms Sprache in 600 ms während der Vorstellung = dazwischenreden
+VOICE_RMS = 700  # Lautstärke (int16-RMS), ab der ein 20-ms-Paket als Ton zählt
+VOICE_MIN_FRAMES = 6  # erst ab 120 ms Ton ist es Sprache – nicht das Knacken beim Abnehmen
 HANG_UP = types.FunctionDeclaration(
     name="hang_up",
     description="Legt auf. Erst aufrufen, nachdem du dich verabschiedet hast.",
@@ -62,7 +73,8 @@ async def incoming(request: web.Request) -> web.Response:
             '<Say language="de-DE">Diese Nummer ist nicht erreichbar.</Say><Hangup/></Response>'
         ))
     log.info("Eingehender Anruf von %s", caller)
-    key = calls.new_session(calls.CallSession("inbound", caller, sid=params.get("CallSid")))
+    key = calls.new_session(calls.CallSession("inbound", caller, sid=params.get("CallSid"),
+                                              family=family_member(caller)))
     return web.Response(content_type="text/xml", text=calls.stream_twiml(key))
 
 
@@ -75,6 +87,8 @@ async def status(request: web.Request) -> web.Response:
     key = next((k for k, s in calls.pending.items() if s.sid == sid), None)
     if key and state in ("busy", "no-answer", "failed", "canceled", "completed"):
         session = calls.pending.pop(key)
+        if session.warmup:
+            session.warmup.discard()
         reason = {"busy": "besetzt", "no-answer": "niemand ist rangegangen", "failed": "Verbindung fehlgeschlagen",
                   "canceled": "abgebrochen"}.get(state, "kein Gespräch zustande gekommen")
         await _finish(session, not_reached=reason)
@@ -85,7 +99,7 @@ def _live_tools(session: calls.CallSession) -> tuple[list, dict, list]:
     """Familie am Telefon: alle Hans-Tools. Fremde (ausgehende Anrufe): nur frei/belegt + Termin eintragen –
     so kann Hans private Inhalte gar nicht erst verraten, egal wie geschickt gefragt wird."""
     skills = [s for s in hans_tools.load() if s.name != calls.NAME]
-    if session.direction == "outbound":
+    if session.direction == "outbound" and not session.family:
         from langchain_core.tools import tool
 
         from agentic_hans.tools import calendar
@@ -108,11 +122,17 @@ def _system_prompt(session: calls.CallSession, skills) -> str:
     now = datetime.now(TZ)
     parts = [HANS_MD.read_text().strip(), *(s.instructions for s in skills if s.instructions),
              CALL_MD.read_text().strip().replace("{on_behalf_of}", calls.ON_BEHALF_OF)]
-    if session.direction == "outbound":
+    if session.direction == "outbound" and session.family:
+        parts.append(f"## Dieses Gespräch\nDu hast {session.family} angerufen (Familie, kein Fremder – "
+                     f"„Wenn dich ein Familienmitglied anruft“ gilt sinngemäß, du darfst alles wie im Chat).\n"
+                     f"Anlass: {session.task}\nDetails: {session.details or '–'}\n"
+                     f"Begrüße {session.family} locker mit Namen und komm direkt zum Anlass.")
+    elif session.direction == "outbound":
         parts.append(f"## Dein Auftrag für dieses Gespräch\nDu hast {session.number} angerufen.\n"
                      f"Auftrag: {session.task}\nDetails: {session.details or '–'}")
     else:
-        parts.append("## Dieses Gespräch\nEin Familienmitglied ruft dich an. Sprich mit ihm wie im Chat.")
+        who = session.family or "Ein Familienmitglied"
+        parts.append(f"## Dieses Gespräch\n{who} ruft dich an. Sprich wie im Chat.")
     parts.append(f"Jetzt ist {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} Uhr (Europe/Berlin).")
     return "\n\n".join(parts)
 
@@ -146,7 +166,18 @@ async def stream(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.CallSession) -> None:
+@dataclass
+class _Live:
+    cm: Any  # Kontextmanager der Gemini-Live-Verbindung
+    live: Any
+    by_name: dict
+    prepared: bool = False  # Vorstellung wurde schon beim Klingeln angestoßen
+    intro: bytearray = field(default_factory=bytearray)  # Vorstellung (μ-law 8 kHz), wächst während der Erzeugung
+    intro_text: str = ""
+    intro_done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+async def _open(session: calls.CallSession) -> _Live:
     skills, by_name, decls = _live_tools(session)
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
@@ -154,11 +185,141 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
         tools=[types.Tool(function_declarations=decls)],
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
+        # Satzende schneller erkennen, damit die Antwortpausen kürzer werden
+        realtime_input_config=types.RealtimeInputConfig(automatic_activity_detection=types.AutomaticActivityDetection(
+            end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH, silence_duration_ms=500,
+        )),
         speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=calls.VOICE))),
     )
     client = genai.Client(http_options=types.HttpOptions(api_version="v1beta"))
-    heard = asyncio.Event()  # hat das Gegenüber schon etwas gesagt?
+    cm = client.aio.live.connect(model=calls.MODEL, config=config)
+    return _Live(cm, await cm.__aenter__(), by_name)
+
+
+async def _close(lv: _Live) -> None:
+    with contextlib.suppress(Exception):
+        await lv.cm.__aexit__(None, None, None)
+
+
+async def _run_tools(lv: _Live, msg, session: calls.CallSession) -> bool:
+    """Tool-Aufrufe von Gemini ausführen; True, wenn Hans auflegen will."""
+    hang_up, responses = False, []
+    for fc in msg.tool_call.function_calls:
+        if fc.name == "hang_up":
+            hang_up, result = True, "Wird aufgelegt."
+        elif tool := lv.by_name.get(fc.name):
+            log.info("Telefon-Tool %s(%s)", fc.name, fc.args)
+            try:
+                result = str(await tool.ainvoke(fc.args or {}))
+            except Exception as e:
+                result = f"Fehler: {e}"
+        else:
+            result = f"Unbekanntes Tool {fc.name}"
+        session.transcript.append(f"[{fc.name}] {result[:300]}")
+        responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response={"result": result}))
+    await lv.live.send_tool_response(function_responses=responses)
+    return hang_up
+
+
+INTRO_HINT = ("(Es klingelt gerade. Sprich jetzt deine kurze Vorstellung mit dem Anlass, als hätte das Gegenüber "
+              "eben abgenommen und sich gemeldet. Sie wird abgespielt, sobald abgenommen wurde. Danach hörst du zu.)")
+
+
+async def _collect_intro(lv: _Live, session: calls.CallSession) -> None:
+    """Gemini erzeugt die Vorstellung etwa in Echtzeit – sammeln, während es klingelt bzw. schon abgespielt wird."""
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    try:
+        while not lv.intro_done.is_set():
+            async for msg in lv.live.receive():
+                if msg.usage_metadata:
+                    usage.record_gemini("Telefon", calls.MODEL, msg.usage_metadata)
+                if msg.tool_call:
+                    await _run_tools(lv, msg, session)
+                sc = msg.server_content
+                if not sc:
+                    continue
+                for part in (sc.model_turn.parts or []) if sc.model_turn else []:
+                    if part.inline_data and part.inline_data.data:
+                        lv.intro += audio.gemini_to_twilio(part.inline_data.data)
+                if sc.output_transcription and sc.output_transcription.text:
+                    lv.intro_text += sc.output_transcription.text
+                if sc.turn_complete or sc.interrupted:
+                    lv.intro_done.set()
+                    break
+        log.info("Vorstellung erzeugt in %.1f s (%.1f s Audio)", loop.time() - t0, len(lv.intro) / 8000)
+    finally:
+        lv.intro_done.set()
+
+
+class Warmup:
+    """Für ausgehende Anrufe: verbindet sich schon beim Wählen mit Gemini und lässt die Vorstellung erzeugen.
+    Schließt die Verbindung selbst, wenn niemand abnimmt."""
+
+    def __init__(self, session: calls.CallSession):
+        self.lv: _Live | None = None
+        self._ready = asyncio.Event()
+        self._claimed = asyncio.Event()
+        self._task = asyncio.create_task(self._run(session))
+
+    async def _run(self, session: calls.CallSession) -> None:
+        claimed = False
+        try:
+            self.lv = await _open(session)
+            await self.lv.live.send_realtime_input(text=INTRO_HINT)
+            self.lv.prepared = True
+            self._ready.set()
+            await _collect_intro(self.lv, session)
+            await asyncio.wait_for(self._claimed.wait(), WARMUP_TTL)
+            claimed = True
+        except TimeoutError:
+            log.info("Vorbereitete Verbindung verfällt (nicht abgenommen)")
+        except asyncio.CancelledError:
+            claimed = self._claimed.is_set()
+        except Exception as e:
+            claimed = False
+            log.warning("Vorbereitung fehlgeschlagen: %s: %s", type(e).__name__, str(e)[:200])
+        finally:
+            self._ready.set()
+            if self.lv and not claimed:
+                await _close(self.lv)
+                if not self._claimed.is_set():
+                    self.lv = None
+
+    async def claim(self, timeout: float) -> _Live | None:
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout)
+        except TimeoutError:
+            self.discard()
+            return None
+        if self.lv and self.lv.prepared:
+            self._claimed.set()
+            return self.lv
+        return None
+
+    def discard(self) -> None:
+        if not self._claimed.is_set():
+            self._task.cancel()
+
+
+async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.CallSession) -> None:
+    loop = asyncio.get_running_loop()
+    t_start = loop.time()
+    lv = await session.warmup.claim(timeout=2.5) if session.warmup else None
+    if lv is None:
+        lv = await _open(session)
+    live = lv.live
+    voice = {"frames": 0, "last": -1.0}  # eigene Lautstärkemessung auf der Leitung
+    recent = deque(maxlen=BARGE_IN_WINDOW)  # stimmhaft ja/nein der letzten 20-ms-Pakete
+    held = deque(maxlen=75)  # letzte 1,5 s Telefon-Audio, solange Gemini noch nichts davon bekommt
+    hans_speaking = asyncio.Event()  # Hans hat begonnen (Ton oder Tool-Aufruf)
+    # mit vorbereiteter Vorstellung bekommt Gemini das Telefon-Audio erst ab der Vorstellung –
+    # sonst antwortet es parallel selbst auf das „Hallo?“
+    forward = asyncio.Event()
+    if not lv.prepared:
+        forward.set()
+    intro_playing = False
     done = asyncio.Event()
     hang_up_requested = False
 
@@ -166,88 +327,136 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
         if not ws.closed:
             await ws.send_json({"streamSid": stream_sid, **event})
 
-    async with client.aio.live.connect(model=calls.MODEL, config=config) as live:
-
-        async def phone_to_gemini() -> None:
-            async for msg in ws:
-                if msg.type != WSMsgType.TEXT:
-                    break
-                data = json.loads(msg.data)
-                event = data.get("event")
-                if event == "media":
-                    pcm = audio.twilio_to_gemini(base64.b64decode(data["media"]["payload"]))
+    async def phone_to_gemini() -> None:
+        nonlocal intro_playing
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                break
+            data = json.loads(msg.data)
+            event = data.get("event")
+            if event == "media":
+                raw = base64.b64decode(data["media"]["payload"])
+                voiced = audio.rms(raw) > VOICE_RMS
+                recent.append(voiced)
+                if voiced:
+                    voice["frames"] += 1
+                    voice["last"] = loop.time()
+                pcm = audio.twilio_to_gemini(raw)
+                if intro_playing and sum(recent) >= BARGE_IN_FRAMES:
+                    log.info("Gegenüber redet in die Vorstellung – breche ab")
+                    intro_playing = False
+                    await send_twilio({"event": "clear"})
+                    # Gemini soll die Worte hören, mit denen das Gegenüber dazwischengeredet hat – das bricht
+                    # auch die noch laufende Erzeugung der Vorstellung ab (server_content.interrupted)
+                    while held:
+                        await live.send_realtime_input(audio=types.Blob(data=held.popleft(), mime_type="audio/pcm;rate=16000"))
+                    forward.set()
+                if forward.is_set():
                     await live.send_realtime_input(audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000"))
-                elif event == "mark" and data["mark"]["name"] == "bye":
-                    break  # Abschied ist fertig abgespielt
-                elif event == "stop":
-                    break
-            done.set()
+                elif intro_playing:
+                    held.append(pcm)
+            elif event == "mark" and data["mark"]["name"] == "intro":
+                intro_playing = False
+            elif event == "mark" and data["mark"]["name"] == "bye":
+                break  # Abschied ist fertig abgespielt
+            elif event == "stop":
+                break
+        done.set()
 
-        async def gemini_to_phone() -> None:
-            nonlocal hang_up_requested
-            said, spoken = "", ""
-            while not done.is_set():
-                async for msg in live.receive():
-                    if msg.tool_call:
-                        responses = []
-                        for fc in msg.tool_call.function_calls:
-                            if fc.name == "hang_up":
-                                hang_up_requested, result = True, "Wird aufgelegt."
-                            elif tool := by_name.get(fc.name):
-                                log.info("Telefon-Tool %s(%s)", fc.name, fc.args)
-                                try:
-                                    result = str(await tool.ainvoke(fc.args or {}))
-                                except Exception as e:
-                                    result = f"Fehler: {e}"
-                            else:
-                                result = f"Unbekanntes Tool {fc.name}"
-                            session.transcript.append(f"[{fc.name}] {result[:300]}")
-                            responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response={"result": result}))
-                        await live.send_tool_response(function_responses=responses)
-                    sc = msg.server_content
-                    if not sc:
-                        continue
-                    if sc.interrupted:  # Gegenüber redet dazwischen → Ansage sofort abbrechen
-                        await send_twilio({"event": "clear"})
-                    if sc.model_turn:
-                        for part in sc.model_turn.parts or []:
-                            if part.inline_data and part.inline_data.data:
-                                payload = base64.b64encode(audio.gemini_to_twilio(part.inline_data.data)).decode()
-                                await send_twilio({"event": "media", "media": {"payload": payload}})
-                    if sc.input_transcription and sc.input_transcription.text:
-                        heard.set()
-                        if said:
-                            session.transcript.append(f"Hans: {said.strip()}")
-                            said = ""
-                        spoken += sc.input_transcription.text
-                    if sc.output_transcription and sc.output_transcription.text:
-                        if spoken:
-                            session.transcript.append(f"Gegenüber: {spoken.strip()}")
-                            spoken = ""
-                        said += sc.output_transcription.text
-                    if sc.turn_complete:
-                        for who, text in (("Gegenüber", spoken), ("Hans", said)):
-                            if text.strip():
-                                session.transcript.append(f"{who}: {text.strip()}")
-                        said, spoken = "", ""
-                        if hang_up_requested:
-                            # Twilio meldet die Marke zurück, sobald alles davor abgespielt ist
-                            await send_twilio({"event": "mark", "mark": {"name": "bye"}})
+    async def gemini_to_phone() -> None:
+        nonlocal hang_up_requested
+        said, spoken = "", ""
+        await lv.intro_done.wait() if lv.prepared else None  # bis dahin liest _collect_intro die Antworten
+        while not done.is_set():
+            async for msg in live.receive():
+                if msg.usage_metadata:
+                    usage.record_gemini("Telefon", calls.MODEL, msg.usage_metadata)
+                if msg.tool_call:
+                    hans_speaking.set()
+                    hang_up_requested = await _run_tools(lv, msg, session) or hang_up_requested
+                sc = msg.server_content
+                if not sc:
+                    continue
+                if sc.interrupted:  # Gegenüber redet dazwischen → Ansage sofort abbrechen
+                    await send_twilio({"event": "clear"})
+                if sc.model_turn:
+                    for part in sc.model_turn.parts or []:
+                        if part.inline_data and part.inline_data.data:
+                            if not hans_speaking.is_set():
+                                hans_speaking.set()
+                                log.info("Hans spricht nach %.1f s", loop.time() - t_start)
+                            payload = base64.b64encode(audio.gemini_to_twilio(part.inline_data.data)).decode()
+                            await send_twilio({"event": "media", "media": {"payload": payload}})
+                if sc.input_transcription and sc.input_transcription.text:
+                    if said:
+                        session.transcript.append(f"Hans: {said.strip()}")
+                        said = ""
+                    spoken += sc.input_transcription.text
+                if sc.output_transcription and sc.output_transcription.text:
+                    if spoken:
+                        session.transcript.append(f"Gegenüber: {spoken.strip()}")
+                        spoken = ""
+                    said += sc.output_transcription.text
+                if sc.turn_complete:
+                    for who, text in (("Gegenüber", spoken), ("Hans", said)):
+                        if text.strip():
+                            session.transcript.append(f"{who}: {text.strip()}")
+                    said, spoken = "", ""
+                    if hang_up_requested:
+                        # Twilio meldet die Marke zurück, sobald alles davor abgespielt ist
+                        await send_twilio({"event": "mark", "mark": {"name": "bye"}})
 
-        async def kick_off() -> None:
-            if session.direction == "inbound":
-                await live.send_realtime_input(text="(Anruf angenommen – begrüße kurz.)")
-                return
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(heard.wait(), SILENCE_BEFORE_INTRO)
-                return
-            await live.send_realtime_input(text="(Das Gegenüber hat abgenommen, sagt aber nichts – stell dich vor.)")
+    async def kick_off() -> None:
+        nonlocal intro_playing
+        if session.direction == "inbound":
+            await live.send_realtime_input(text="(Anruf angenommen – begrüße kurz.)")
+            return
+        while not hans_speaking.is_set():
+            now = loop.time()
+            heard = voice["frames"] >= VOICE_MIN_FRAMES
+            if now - voice["last"] < 0.25:  # da spricht gerade jemand
+                pass
+            elif heard and now - voice["last"] > INTRO_AFTER_HELLO:
+                break
+            elif not heard and now - t_start > INTRO_AFTER_SILENCE:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            return
+        if lv.prepared:
+            hans_speaking.set()
+            intro_playing = True
+            log.info("Hans spricht nach %.1f s (vorbereitete Vorstellung, %.1f s schon fertig)",
+                     loop.time() - t_start, len(lv.intro) / 8000)
+            sent = 0
+            # abspielen, was schon da ist, und den Rest nachschieben, sobald Gemini ihn liefert
+            while intro_playing and not (lv.intro_done.is_set() and sent >= len(lv.intro)):
+                if sent < len(lv.intro):
+                    chunk, sent = bytes(lv.intro[sent:]), len(lv.intro)
+                    for i in range(0, len(chunk), 160):
+                        await send_twilio({"event": "media",
+                                           "media": {"payload": base64.b64encode(chunk[i:i + 160]).decode()}})
+                else:
+                    await asyncio.sleep(0.02)
+            await send_twilio({"event": "mark", "mark": {"name": "intro"}})
+            if voice["frames"] >= VOICE_MIN_FRAMES:
+                session.transcript.append("Gegenüber: (meldet sich)")
+            session.transcript.append(f"Hans: {lv.intro_text.strip()}")
+            forward.set()
+        else:
+            heard = voice["frames"] >= VOICE_MIN_FRAMES
+            await live.send_realtime_input(text="(Das Gegenüber hat sich gemeldet – stell dich jetzt vor.)" if heard
+                                           else "(Das Gegenüber hat abgenommen, sagt aber nichts – stell dich vor.)")
+            log.info("Anstoß zur Vorstellung nach %.1f s", loop.time() - t_start)
 
+    try:
         tasks = [asyncio.create_task(c()) for c in (phone_to_gemini, gemini_to_phone, kick_off)]
         await done.wait()
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        await _close(lv)
 
 
 async def _finish(session: calls.CallSession, not_reached: str | None = None) -> None:
@@ -271,7 +480,7 @@ async def _finish(session: calls.CallSession, not_reached: str | None = None) ->
         summary = f"📞 {session.number} nicht erreicht ({not_reached}). Auftrag war: {session.task}"
     else:
         summary = f"📞 Anruf bei {session.number} beendet. Auftrag: {session.task}"
-        if model := llm.chat_model([]):
+        if model := llm.chat_model([], purpose="Anrufbericht"):
             try:
                 reply = await model.ainvoke([
                     SystemMessage("Du bist Hans. Fasse ein Telefonat, das du im Auftrag geführt hast, für den "

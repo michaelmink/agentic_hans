@@ -32,7 +32,7 @@ from typing import Awaitable, Callable, Literal
 
 from langchain_core.runnables import RunnableConfig
 
-from agentic_hans.config import DATA_DIR, TZ
+from agentic_hans.config import DATA_DIR, FAMILY_PHONES, TZ, family_member
 
 log = logging.getLogger("hans.calls")
 
@@ -59,6 +59,8 @@ class CallSession:
     task: str = ""
     details: str = ""
     chat_id: str | None = None  # wohin der Bericht geht
+    family: str | None = None  # Name, wenn das Gegenüber zur Familie gehört (dann volle Tools)
+    warmup: object | None = None  # server.Warmup: Gemini-Verbindung + Vorstellung, vorbereitet beim Klingeln
     sid: str | None = None
     transcript: list[str] = field(default_factory=list)
     started: datetime = field(default_factory=lambda: datetime.now(TZ))
@@ -135,12 +137,18 @@ async def call_phone(number: str, task: str, details: str, config: RunnableConfi
     reservieren, nachfragen). Kehrt sofort zurück; das Ergebnis kommt nach dem Gespräch als eigene Nachricht.
     Nur aufrufen, nachdem der Nutzer Nummer und Auftrag ausdrücklich bestätigt hat.
 
+    Familienmitglieder ({family}) können statt mit Nummer mit Namen angerufen werden, z. B. um sie zu
+    erinnern oder etwas auszurichten – dann reicht eine kurze Rückfrage, wenn es nicht der Anfragende selbst ist.
+
     Args:
-        number: Telefonnummer, z. B. "07071 123456" oder "+49 7071 123456".
+        number: Telefonnummer, z. B. "07071 123456", oder Name eines Familienmitglieds, z. B. "Janine".
         task: Der Auftrag in einem Satz, z. B. "Zahnarzttermin für Joris zur Kontrolle vereinbaren".
         details: Alles, was am Telefon gebraucht wird: Namen, Geburtsdatum, Versicherung, Wunschzeiten,
             Personenzahl, was auf keinen Fall zugesagt werden darf usw. Leer lassen, wenn nichts weiter.
     """
+    by_name = {n.lower(): num for n, num in FAMILY_PHONES.items()}
+    if number.strip().lower() in by_name:
+        number = "+" + by_name[number.strip().lower()]
     try:
         to = normalize(number)
     except ValueError as e:
@@ -154,16 +162,21 @@ async def call_phone(number: str, task: str, details: str, config: RunnableConfi
             log.info("Tunnel vor dem Anruf neu aufgebaut")
         else:
             return "Anruf nicht möglich: Hans ist gerade von außen nicht erreichbar (Tunnel). Später nochmal versuchen."
-    session = CallSession("outbound", to, task, details, chat_id=config["configurable"].get("thread_id"))
+    session = CallSession("outbound", to, task, details, chat_id=config["configurable"].get("thread_id"),
+                          family=family_member(to))
     key = new_session(session)
+    from agentic_hans.tools.calls import server
+
+    session.warmup = server.Warmup(session)  # läuft parallel zum Wählen und Klingeln
     try:
         call = await asyncio.to_thread(
             twilio_client().calls.create,
-            to=to, from_=_env()[2], twiml=stream_twiml(key), time_limit=MAX_MINUTES * 60,
+            to=to, from_=_env()[2], twiml=stream_twiml(key), time_limit=MAX_MINUTES * 60, timeout=30,
             status_callback=public_url("/calls/status"), status_callback_event=["completed"],
         )
     except Exception as e:
         pending.pop(key, None)
+        session.warmup.discard()
         log.error("Anruf an %s fehlgeschlagen: %s", to, e)
         return f"Anruf konnte nicht gestartet werden: {str(e)[:200]}"
     session.sid = call.sid
@@ -191,5 +204,7 @@ def get_call_result(call_id: str | None = None) -> str:
     latest = sorted(CALLS_DIR.glob("*.md"))[-10:]
     return "\n".join(p.read_text().split("\n", 4)[0] + f" (call_id: {p.stem.rsplit('-', 1)[-1]})" for p in latest)
 
+
+call_phone.__doc__ = call_phone.__doc__.replace("{family}", ", ".join(FAMILY_PHONES) or "keine hinterlegt")
 
 TOOLS = [call_phone, get_call_result]

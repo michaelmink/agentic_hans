@@ -13,6 +13,7 @@ in die .env; daraus holt Hans sich bei Bedarf selbst neue Zugriffstoken.
 import json
 import logging
 import os
+import threading
 from datetime import date, datetime, time, timedelta
 from functools import cache
 from urllib.parse import parse_qs, urlparse
@@ -104,8 +105,17 @@ def authorize(redirect_url: str | None = None) -> None:
     print(f"✅ GOOGLE_REFRESH_TOKEN in {ENV_FILE} gespeichert (Rechte: {', '.join(creds.granted_scopes or SCOPES)})")
 
 
-@cache
+_local = threading.local()
+
+
 def _service():
+    """Eine Verbindung pro Thread: httplib2 ist nicht thread-sicher, Tools laufen aber parallel in Threads."""
+    if not hasattr(_local, "service"):
+        _local.service = _build_service()
+    return _local.service
+
+
+def _build_service():
     client_id, client_secret = _client()
     refresh_token = os.getenv("GOOGLE_REFRESH_TOKEN")
     if not (client_id and client_secret and refresh_token):

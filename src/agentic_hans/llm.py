@@ -14,6 +14,8 @@ import os
 from langchain.chat_models import init_chat_model
 from langchain_core.tools import BaseTool
 
+from agentic_hans import usage
+
 log = logging.getLogger("hans.llm")
 
 
@@ -21,13 +23,13 @@ def model_specs() -> list[str]:
     return [m.strip() for m in os.getenv("HANS_MODEL", "openai:gpt-6-luna").split(",") if m.strip()]
 
 
-def chat_model(tools: list[BaseTool]):
+def chat_model(tools: list[BaseTool], purpose: str = "Chat"):
     """Erstes Modell aus HANS_MODEL, die übrigen als automatische Ausweichmodelle."""
     models = []
     for spec in model_specs():
         try:
             # 2 Wiederholungen (mit Backoff) überbrücken kurze Überlastungen, bevor das Ausweichmodell übernimmt
-            m = init_chat_model(spec, max_retries=2, timeout=60)
+            m = init_chat_model(spec, max_retries=2, timeout=60, callbacks=[usage.Tracker(purpose)])
         except Exception as e:  # z. B. fehlender API-Key
             log.warning("%s nicht nutzbar: %s", spec, str(e)[:150])
             continue

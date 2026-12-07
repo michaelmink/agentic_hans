@@ -44,6 +44,12 @@ def resample(samples: np.ndarray, src: int, dst: int) -> np.ndarray:
     return np.interp(positions, np.arange(len(x)), x).astype(np.int16)
 
 
+def rms(ulaw: bytes) -> float:
+    """Lautstärke eines μ-law-Pakets (int16-Skala)."""
+    s = ulaw_to_pcm16(ulaw).astype(np.float32)
+    return float(np.sqrt(np.mean(s * s))) if len(s) else 0.0
+
+
 def twilio_to_gemini(payload: bytes) -> bytes:
     return resample(ulaw_to_pcm16(payload), 8000, 16000).astype("<i2").tobytes()
 

@@ -10,6 +10,8 @@ import os
 from langchain.chat_models import init_chat_model
 from pydantic import BaseModel, Field
 
+from agentic_hans import usage
+
 
 class _Matches(BaseModel):
     numbers: list[int] = Field(description="Nummern der passenden Einträge")
@@ -29,7 +31,8 @@ def select(query: str, entries: list[str], what: str = "Einträge", hint: str = 
         "\n\n" + listing
     )
     model = init_chat_model(
-        os.getenv("HANS_SEARCH_MODEL", "google_genai:gemini-3.5-flash-lite"), max_retries=2, timeout=30
+        os.getenv("HANS_SEARCH_MODEL", "google_genai:gemini-3.5-flash-lite"),
+        max_retries=2, timeout=30, callbacks=[usage.Tracker("Suche")],
     )
     result = model.with_structured_output(_Matches).invoke(prompt)
     return {entries[i] for i in result.numbers if 0 <= i < len(entries)}

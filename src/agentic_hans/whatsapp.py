@@ -20,17 +20,18 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.errors import GraphRecursionError
 from neonize.aioze.client import NewAClient
 from neonize.aioze.events import ConnectedEv, MessageEv, PairStatusEv
 from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import AudioMessage
 from neonize.utils.enum import ChatPresence, ChatPresenceMedia, MediaType
+from neonize.utils.jid import build_jid
 
 from agentic_hans import graph as hans_graph, tts
-from agentic_hans.config import DATA_DIR
-from agentic_hans.tools import calls
+from agentic_hans.config import DATA_DIR, FAMILY_PHONES, family_member
+from agentic_hans.tools import calls, messages as family_messages, reminders
 
 MEDIA_DIR = DATA_DIR / "media"
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -54,6 +55,7 @@ client = NewAClient(str(DATA_DIR / "whatsapp.sqlite3"))
 agent = None  # wird in main() mit Checkpointer gebaut
 memory: AsyncSqliteSaver | None = None
 chats: dict[str, object] = {}  # chat_id → JID, damit Hans auch von sich aus schreiben kann (z. B. Anrufberichte)
+family_chats: dict[str, str] = {}  # Name → chat_id (WhatsApp liefert teils LIDs statt Nummern)
 
 
 @dataclass
@@ -61,6 +63,7 @@ class Incoming:
     chat_id: str  # = LangGraph thread_id → eigenes Gedächtnis pro Chat
     sender: str
     text: str | None
+    sender_name: str | None = None  # Familienmitglied laut HANS_FAMILY_PHONES
     media_path: Path | None = None
     media_type: str | None = None  # "audio" | "image" | "pdf"
     media_mime: str | None = None
@@ -107,6 +110,7 @@ async def parse(c: NewAClient, ev: MessageEv) -> Incoming:
         chat_id=src.Chat.User,
         sender=src.Sender.User,
         text=msg.conversation or msg.extendedTextMessage.text or None,
+        sender_name=family_member(src.Sender.User, src.SenderAlt.User),
     )
 
     if msg.HasField("audioMessage"):
@@ -139,9 +143,10 @@ async def handle(inc: Incoming) -> str:
         "media_path": str(inc.media_path) if inc.media_path else None,
         "media_type": inc.media_type,
         "media_mime": inc.media_mime,
+        "sender_name": inc.sender_name,
     }
     # recursion_limit begrenzt die agent⇄tools-Runden
-    config = {"configurable": {"thread_id": inc.chat_id}, "recursion_limit": 12}
+    config = {"configurable": {"thread_id": inc.chat_id, "sender_name": inc.sender_name}, "recursion_limit": 12}
     try:
         result = await agent.ainvoke(state, config)
     except GraphRecursionError:
@@ -227,6 +232,8 @@ async def on_message(c: NewAClient, ev: MessageEv) -> None:
     if src.IsGroup or not is_allowed(ev):
         return
     chats[src.Chat.User] = src.Chat
+    if name := family_member(src.Sender.User, src.SenderAlt.User):
+        family_chats[name] = src.Chat.User
 
     try:
         inc = await parse(c, ev)
@@ -261,6 +268,23 @@ async def report(chat_id: str, text: str, call_id: str | None = None) -> None:
     await agent.aupdate_state({"configurable": {"thread_id": chat_id}}, {"messages": messages}, as_node="agent")
 
 
+async def deliver_to_family(name: str, text: str, sender: str | None = None) -> str | None:
+    """send_message-Tool: an ein Familienmitglied schreiben und im Gedächtnis seines Chats vermerken."""
+    chat_id = family_chats.get(name, FAMILY_PHONES[name])
+    if not allowed_to_send(chat_id):
+        return "Sendebremse aktiv – gerade zu viele Nachrichten an diesen Chat."
+    jid = chats.get(chat_id) or build_jid(FAMILY_PHONES[name], "s.whatsapp.net")
+    await client.send_message(jid, text)
+    # Damit Hans den Zusammenhang kennt, wenn der Empfänger antwortet. Der Hinweis steht als Human-Nachricht
+    # davor, weil das Gedächtnis den Verlauf immer ab einer Human-Nachricht beginnen lässt.
+    origin = f"im Auftrag von {sender}" if sender and sender != name else "von dir aus"
+    note = HumanMessage(f"[Systemhinweis, nicht von {name}: Du hast {name} gerade {origin} diese Nachricht geschickt.]")
+    await agent.aupdate_state(
+        {"configurable": {"thread_id": chat_id}}, {"messages": [note, AIMessage(text)]}, as_node="agent"
+    )
+    return None
+
+
 async def main() -> None:
     global agent, memory
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -268,10 +292,14 @@ async def main() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
     async with AsyncSqliteSaver.from_conn_string(str(DATA_DIR / "memory.sqlite3")) as memory:
         agent = hans_graph.build(memory)
+        family_messages.deliver = deliver_to_family
+        reminders.deliver = deliver_to_family
         if calls.available():
             from agentic_hans.tools.calls import server as call_server
 
             calls.report = report
             await call_server.start()
+        if reminders.available():
+            asyncio.create_task(reminders.run())
         await client.connect()
         await client.idle()

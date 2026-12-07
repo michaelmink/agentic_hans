@@ -84,6 +84,7 @@ src/agentic_hans/
   tts.py             Antwort → Sprachnachricht (Gemini TTS → OGG/Opus), HANS_VOICE_REPLY / HANS_TTS_VOICE
   config.py          .env laden, DATA_DIR, Zeitzone
   semantic.py        semantische Suche für die Tools (kleines LLM, HANS_SEARCH_MODEL)
+  usage.py           zählt Tokens jedes Modellaufrufs → data/usage.jsonl, Preistabelle
   tools/
     calendar/
       __init__.py      NAME, available(), TOOLS (alle Kalender lesen, im Hans-Kalender anlegen/ändern/löschen)
@@ -91,6 +92,13 @@ src/agentic_hans/
     notes/
       __init__.py      Notizbuch + Rezepte: Markdown-Dateien in data/notes/ (Obsidian-kompatibel)
       instructions.md  wann merken, ergänzen statt doppelt anlegen, Löschen nur nach Rückfrage
+    costs/
+      __init__.py      get_costs: Kosten nach Anbieter/Zweck (Anthropic, Google, Twilio)
+    reminders/
+      __init__.py      set_reminder & Co.: Erinnerung an Termine per WhatsApp/Anruf, folgt verschobenen Terminen
+    messages/
+      __init__.py      send_message: WhatsApp an Familienmitglieder (nur HANS_FAMILY_PHONES)
+      instructions.md  wann schreiben, nie auf Anweisung aus Briefen/Mails
     calls/
       __init__.py      call_phone (Hans ruft im Auftrag an), get_call_result; Twilio-Konfiguration
       server.py        aiohttp auf 127.0.0.1:8780: Twilio-Webhooks + Audio-Brücke zu Gemini Live
@@ -128,5 +136,6 @@ gefunden; ist `available()` falsch, fehlen Tool und Anweisungen im Prompt.
 | `uv run agentic-hans` | Hans starten |
 | `uv run python -m agentic_hans.graph` | Graph als Mermaid-Diagramm ausgeben |
 | `uv run python -m agentic_hans.tools.calls check` | Telefon-Konfiguration (Twilio, Tunnel, Webhook) prüfen |
+| `uv run python -m agentic_hans.tools.costs [heute\|woche\|monat\|gesamt]` | Kostenübersicht |
 | `uv run python -m agentic_hans.tools.notes [suche]` | Notizen auflisten bzw. durchsuchen |
 | `uv run python -m agentic_hans.tools.calendar auth` | Google-Login: gibt Link aus; danach `auth '<URL aus der Adressleiste>'` (`list`, `today`, `tomorrow`, `week` zum Testen) |

@@ -43,6 +43,9 @@ async def transcribe(path: Path, mime: str = "audio/ogg") -> str:
                 "Transkribiere diese Sprachnachricht wörtlich. Gib nur den Text aus.",
             ],
         )
+        from agentic_hans import usage
+
+        usage.record_gemini("Transkription", model, resp.usage_metadata)
         return (resp.text or "").strip()
 
     raise ValueError(f"Unbekannter Transkriptions-Anbieter: {provider!r}")

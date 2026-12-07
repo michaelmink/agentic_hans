@@ -43,6 +43,7 @@ class HansState(MessagesState):
     media_path: str | None
     media_type: Literal["audio", "image", "pdf"] | None
     media_mime: str | None
+    sender_name: str | None  # Familienmitglied, das gerade schreibt
 
 
 def base_prompt(skills: list[hans_tools.Skill]) -> str:
@@ -53,9 +54,10 @@ def base_prompt(skills: list[hans_tools.Skill]) -> str:
     return "\n\n".join(parts)
 
 
-def _with_date(prompt: str) -> str:
+def _with_date(prompt: str, sender: str | None = None) -> str:
     now = datetime.now(TZ)
-    return f"{prompt}\n\nJetzt ist {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} Uhr (Europe/Berlin)."
+    who = f"\n\nDu schreibst gerade mit {sender}. „Ich“, „mich“, „mein“ meint {sender}." if sender else ""
+    return f"{prompt}{who}\n\nJetzt ist {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} Uhr (Europe/Berlin)."
 
 
 async def preprocess(state: HansState) -> dict:
@@ -90,7 +92,7 @@ def build(checkpointer=None):
         if model is None:
             return {"messages": [AIMessage("😵 Kein Sprachmodell konfiguriert – HANS_MODEL/API-Key prüfen.")]}
         try:
-            reply = await model.ainvoke([SystemMessage(_with_date(prompt)), *history])
+            reply = await model.ainvoke([SystemMessage(_with_date(prompt, state.get("sender_name"))), *history])
         except Exception as e:
             log.error("Alle Modelle fehlgeschlagen: %s: %s", type(e).__name__, str(e)[:200])
             return {"messages": [AIMessage("😵 Gerade ist kein Sprachmodell erreichbar (Guthaben/Überlastung?).")]}

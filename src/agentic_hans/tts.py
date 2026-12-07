@@ -14,6 +14,8 @@ from dataclasses import dataclass
 import numpy as np
 import soundfile as sf
 
+from agentic_hans import usage
+
 @dataclass
 class Voice:
     ogg: bytes
@@ -61,6 +63,7 @@ async def synthesize(text: str) -> Voice:
             ),
         ),
     )
+    usage.record_gemini("Sprachausgabe", model, resp.usage_metadata)
     audio = resp.candidates[0].content.parts[0].inline_data
     if audio.mime_type.startswith("audio/wav") or audio.data[:4] == b"RIFF":
         samples, rate = sf.read(io.BytesIO(audio.data), dtype="int16")
