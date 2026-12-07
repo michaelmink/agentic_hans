@@ -95,6 +95,7 @@ src/agentic_hans/
       __init__.py      call_phone (Hans ruft im Auftrag an), get_call_result; Twilio-Konfiguration
       server.py        aiohttp auf 127.0.0.1:8780: Twilio-Webhooks + Audio-Brücke zu Gemini Live
       audio.py         μ-law 8 kHz ⇄ PCM 16/24 kHz
+      tunnel.py        startet/überwacht einen Cloudflare-Schnelltunnel, falls HANS_PUBLIC_URL leer ist
       call_prompt.md   Verhalten am Telefon (vorstellen, Kalender prüfen, eintragen, auflegen)
       instructions.md  WhatsApp-Seite: erst nachfragen, dann anrufen
 ```
@@ -103,9 +104,13 @@ src/agentic_hans/
 
 1. **Twilio:** Konto anlegen, deutsche Nummer kaufen (Adressnachweis nötig), Account SID + Auth Token und Nummer
    in die `.env` (`TWILIO_*`).
-2. **Cloudflare Tunnel:** `cloudflared` installieren, Tunnel mit einer (Sub-)Domain auf `http://localhost:8780`
-   anlegen und die Adresse als `HANS_PUBLIC_URL` eintragen.
-3. **Twilio-Nummer → Voice → „A call comes in“:** Webhook `POST {HANS_PUBLIC_URL}/calls/incoming`.
+   Statt einer Twilio-Nummer geht auch eine eigene Nummer als „Verified Caller ID“ (dann nur ausgehend).
+2. **Tunnel:** `cloudflared` installieren (z. B. nach `~/.local/bin/`). Ohne `HANS_PUBLIC_URL` startet Hans
+   selbst einen Cloudflare-Schnelltunnel mit wechselnder Adresse, prüft ihn alle 5 Minuten und baut ihn bei
+   Bedarf neu auf (ohne Verfügbarkeitsgarantie). Für den Dauerbetrieb: festen Tunnel mit eigener Domain auf
+   `http://localhost:8780` anlegen und als `HANS_PUBLIC_URL` eintragen.
+3. **Nur mit Twilio-Nummer und fester Adresse:** Nummer → Voice → „A call comes in“:
+   Webhook `POST {HANS_PUBLIC_URL}/calls/incoming`.
 4. Hans starten und prüfen: `uv run python -m agentic_hans.tools.calls check`
 
 Ausgehend ruft Hans nur nach ausdrücklicher Bestätigung im Chat an (max. 10 Anrufe/Tag, 10 min/Anruf);

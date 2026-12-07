@@ -8,7 +8,8 @@ Benötigt in .env:
   TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN
   TWILIO_NUMBER     Twilio-Nummer (raus + rein) oder bei Twilio bestätigte eigene Nummer
                     („Verified Caller ID“, dann nur ausgehende Anrufe)
-  HANS_PUBLIC_URL   öffentliche https-Adresse, die auf HANS_CALLS_PORT zeigt (z. B. Cloudflare Tunnel)
+  HANS_PUBLIC_URL   feste öffentliche https-Adresse, die auf HANS_CALLS_PORT zeigt (Cloudflare Tunnel).
+                    Leer = Hans startet selbst einen Schnelltunnel (tunnel.py, cloudflared nötig).
 Optional: HANS_CALLS_PORT (8780), HANS_CALLS_MODEL, HANS_CALLS_MAX_MINUTES (10),
           HANS_CALLS_MAX_PER_DAY (10), HANS_CALLS_ON_BEHALF_OF (Michi)
 
@@ -74,7 +75,10 @@ def _env() -> tuple[str | None, str | None, str | None, str | None]:
 
 
 def available() -> bool:
-    return all(_env())
+    from agentic_hans.tools.calls import tunnel
+
+    sid, token, number, url = _env()
+    return bool(sid and token and number and (url or tunnel.binary()))
 
 
 def public_url(path: str, scheme: str = "https") -> str:
@@ -143,6 +147,13 @@ async def call_phone(number: str, task: str, details: str, config: RunnableConfi
         return str(e)
     if _rate_limited():
         return f"Tageslimit von {MAX_PER_DAY} Anrufen erreicht."
+    from agentic_hans.tools.calls import tunnel
+
+    if not _env()[3] or not await tunnel.reachable():
+        if not os.getenv("HANS_PUBLIC_URL_FIXED") and await tunnel.ensure(PORT):
+            log.info("Tunnel vor dem Anruf neu aufgebaut")
+        else:
+            return "Anruf nicht möglich: Hans ist gerade von außen nicht erreichbar (Tunnel). Später nochmal versuchen."
     session = CallSession("outbound", to, task, details, chat_id=config["configurable"].get("thread_id"))
     key = new_session(session)
     try:

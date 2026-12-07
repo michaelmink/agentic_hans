@@ -8,7 +8,7 @@ sid, token, number, url = calls._env()
 print("TWILIO_ACCOUNT_SID ", "✅" if sid else "❌ fehlt")
 print("TWILIO_AUTH_TOKEN  ", "✅" if token else "❌ fehlt")
 print("TWILIO_NUMBER      ", number or "❌ fehlt")
-print("HANS_PUBLIC_URL    ", url or "❌ fehlt")
+print("HANS_PUBLIC_URL    ", url or "– (Hans startet selbst einen Schnelltunnel)")
 if sid and token:
     try:
         client = calls.twilio_client()
@@ -26,16 +26,9 @@ if sid and token:
             print("Nummer              ❌ weder Twilio-Nummer noch bestätigte Caller ID")
     except Exception as e:
         print("Twilio-Login        ❌", str(e)[:200])
+from agentic_hans.tools.calls import tunnel
+
+print("cloudflared        ", tunnel.binary() or ("– (nicht nötig)" if url else "❌ nicht gefunden"))
 if url:
-    import aiohttp
-
-    async def probe() -> None:
-        async with aiohttp.ClientSession() as s:
-            try:
-                async with s.post(calls.public_url("/calls/incoming"), timeout=aiohttp.ClientTimeout(total=10)) as r:
-                    # 403 = Server erreichbar, lehnt nur die fehlende Twilio-Signatur ab
-                    print("Tunnel             ", "✅ erreichbar" if r.status == 403 else f"⚠️  HTTP {r.status}")
-            except Exception as e:
-                print("Tunnel              ❌", type(e).__name__, str(e)[:150], "(läuft Hans?)")
-
-    asyncio.run(probe())
+    ok = asyncio.run(tunnel.reachable())
+    print("Erreichbar         ", "✅" if ok else "❌ (läuft Hans? Tunnel?)")

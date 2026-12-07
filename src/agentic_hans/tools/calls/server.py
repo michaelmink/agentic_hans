@@ -3,6 +3,7 @@
 POST /calls/incoming   Twilio: jemand ruft Hans' Nummer an → nur HANS_ALLOWLIST wird verbunden
 POST /calls/status     Twilio: Anruf beendet (für „nicht erreicht“-Berichte)
 GET  /calls/stream     WebSocket: Twilio-Audio ⇄ Gemini Live
+GET  /calls/health     Erreichbarkeitsprüfung für den Tunnel
 """
 
 import asyncio
@@ -303,9 +304,18 @@ async def start() -> web.AppRunner:
     app.router.add_post("/calls/incoming", incoming)
     app.router.add_post("/calls/status", status)
     app.router.add_get("/calls/stream", stream)
-    runner = web.AppRunner(app)
+    app.router.add_get("/calls/health", lambda _: web.Response(text="hans"))
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     # nur lokal; von außen erreichbar über den Tunnel (HANS_PUBLIC_URL)
     await web.TCPSite(runner, "127.0.0.1", calls.PORT).start()
-    log.info("Telefon-Server auf 127.0.0.1:%d, öffentlich %s", calls.PORT, calls.public_url(""))
+    if os.getenv("HANS_PUBLIC_URL"):
+        os.environ["HANS_PUBLIC_URL_FIXED"] = "1"  # feste Adresse aus der .env, nichts selbst starten
+    else:
+        from agentic_hans.tools.calls import tunnel
+
+        if not await tunnel.ensure(calls.PORT):
+            log.error("Kein Tunnel – Anrufe sind nicht möglich, bis er steht")
+        asyncio.create_task(tunnel.watch(calls.PORT))
+    log.info("Telefon-Server auf 127.0.0.1:%d, öffentlich %s", calls.PORT, os.getenv("HANS_PUBLIC_URL", "–"))
     return runner
