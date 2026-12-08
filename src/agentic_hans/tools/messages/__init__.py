@@ -1,5 +1,6 @@
 """WhatsApp-Nachrichten an Familienmitglieder (HANS_FAMILY_PHONES) – nur an diese, an niemanden sonst."""
 
+import asyncio
 import logging
 from typing import Awaitable, Callable
 
@@ -13,6 +14,18 @@ NAME = "Nachrichten"
 
 # vom WhatsApp-Gateway gesetzt: deliver(name, text, sender) → Fehlertext oder None
 deliver: Callable[[str, str, str | None], Awaitable[str | None]] | None = None
+loop: asyncio.AbstractEventLoop | None = None  # Event-Loop des Gateways, für Aufrufe aus Tool-Threads
+
+
+def notify_from_thread(name: str, text: str, sender: str | None) -> str | None:
+    """Aus einem synchronen Tool (Thread) heraus eine Nachricht an ein Familienmitglied schicken."""
+    if deliver is None or loop is None:
+        return "WhatsApp ist gerade nicht verbunden."
+    try:
+        return asyncio.run_coroutine_threadsafe(deliver(name, text, sender), loop).result(timeout=30)
+    except Exception as e:
+        log.warning("Benachrichtigung an %s fehlgeschlagen: %s", name, e)
+        return f"Benachrichtigung an {name} fehlgeschlagen."
 
 
 def available() -> bool:

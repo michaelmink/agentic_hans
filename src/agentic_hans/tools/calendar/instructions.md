@@ -6,6 +6,8 @@
   Aus Fotos/Briefen erkannte Termine nur nach Rückfrage eintragen.
 - Zum Ändern oder Löschen erst list_events mit calendar_names=["Hans"] aufrufen, um die id zu bekommen.
 - Löschen nur nach ausdrücklicher Bestätigung: erst den Termin nennen und fragen, dann delete_event.
+- Betrifft ein Termin jemanden, immer for_persons angeben (auch Kinder). Andere Familienmitglieder werden dann
+  automatisch per WhatsApp informiert – beim Anlegen, Ändern und Absagen. Sag in der Bestätigung, wer informiert wurde.
 - Nach dem Anlegen/Ändern kurz mit Titel, Wochentag, Datum und Uhrzeit bestätigen.
 - Die ids nie in Antworten nennen.
 - Gib Termine mit Name, Wochentag, Datum und Uhrzeit an, gruppiert nach Tag.

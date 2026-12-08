@@ -390,6 +390,7 @@ async def main() -> None:
     async with AsyncSqliteSaver.from_conn_string(str(DATA_DIR / "memory.sqlite3")) as memory:
         agent = hans_graph.build(memory)
         family_messages.deliver = deliver_to_family
+        family_messages.loop = asyncio.get_running_loop()
         reminders.deliver = deliver_to_family
         if calls.available():
             from agentic_hans.tools.calls import server as call_server

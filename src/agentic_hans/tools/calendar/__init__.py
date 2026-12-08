@@ -23,9 +23,10 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from langchain_core.runnables import RunnableConfig
 
 from agentic_hans import semantic
-from agentic_hans.config import DATA_DIR, ENV_FILE, TZ, WEEKDAYS
+from agentic_hans.config import DATA_DIR, ENV_FILE, FAMILY_PHONES, TZ, WEEKDAYS
 
 log = logging.getLogger("hans.calendar")
 
@@ -268,8 +269,35 @@ def _confirm(ev: dict) -> str:
     return line
 
 
+FOR_KEY = "hans_for"  # in extendedProperties.private: für wen der Termin ist (kommagetrennte Namen)
+
+
+def _persons(ev: dict) -> list[str]:
+    raw = ev.get("extendedProperties", {}).get("private", {}).get(FOR_KEY, "")
+    return [p for p in raw.split(",") if p]
+
+
+def _notify(persons: list[str], headline: str, ev: dict, config: RunnableConfig | None) -> str:
+    """Betroffene Familienmitglieder per WhatsApp informieren – außer wer den Auftrag gerade gibt."""
+    from agentic_hans.tools import messages
+
+    sender = ((config or {}).get("configurable") or {}).get("sender_name")
+    phones = {n.lower(): n for n in FAMILY_PHONES}
+    notes = []
+    for person in persons:
+        name = phones.get(person.lower())
+        if name is None:
+            notes.append(f"{person} hat keine Nummer – nicht benachrichtigt")
+        elif name != sender:
+            text = f"{headline}\n{_format(WRITABLE, ev)[1].split(': ', 1)[1].split(' [id:')[0]}"
+            err = messages.notify_from_thread(name, text, sender)
+            notes.append(err or f"{name} benachrichtigt")
+    return f" ({'; '.join(notes)})" if notes else ""
+
+
 def create_event(
-    title: str, start: str, end: str | None = None, location: str | None = None, description: str | None = None
+    title: str, start: str, end: str | None = None, location: str | None = None, description: str | None = None,
+    for_persons: list[str] | None = None, config: RunnableConfig = None,
 ) -> str:
     """Legt einen Termin im eigenen Kalender von Hans an.
 
@@ -279,8 +307,13 @@ def create_event(
         end: Ende im selben Format. Leer = 1 Stunde bzw. ein Tag. Bei ganztägig der letzte Tag (inklusive).
         location: Optionaler Ort.
         description: Optionale Notiz zum Termin.
+        for_persons: Für wen der Termin ist, z. B. ["Janine"] oder ["Joris", "Michi"]. Immer angeben, wenn der
+            Termin jemanden betrifft. Betroffene mit Nummer werden automatisch per WhatsApp benachrichtigt –
+            auch später bei Änderung oder Absage.
     """
     body = {"summary": title, "start": _when(start)}
+    if for_persons:
+        body["extendedProperties"] = {"private": {FOR_KEY: ",".join(p.strip() for p in for_persons if p.strip())}}
     body["end"] = _end(body["start"], end)
     if location:
         body["location"] = location
@@ -291,14 +324,17 @@ def create_event(
     except HttpError as e:
         return _api_error(e)
     log.info("Termin angelegt: %s", ev["id"])
-    return f"Angelegt: {_confirm(ev)}"
+    sender = ((config or {}).get("configurable") or {}).get("sender_name") or "Hans"
+    return f"Angelegt: {_confirm(ev)}" + _notify(_persons(ev), f"📅 {sender} hat einen Termin für dich eingetragen:", ev, config)
 
 
 def update_event(
     event_id: str, title: str | None = None, start: str | None = None, end: str | None = None,
-    location: str | None = None, description: str | None = None,
+    location: str | None = None, description: str | None = None, for_persons: list[str] | None = None,
+    config: RunnableConfig = None,
 ) -> str:
     """Ändert einen Termin im Kalender von Hans. Die id steht bei list_events hinter jedem Hans-Termin.
+    Betroffene (for_persons) werden automatisch über die Änderung informiert.
 
     Args:
         event_id: id des Termins.
@@ -307,6 +343,7 @@ def update_event(
         end: Optional neues Ende im selben Format (bei ganztägig der letzte Tag inklusive).
         location: Optional neuer Ort ("" = Ort entfernen).
         description: Optional neue Notiz ("" = Notiz entfernen).
+        for_persons: Optional neue Liste, für wen der Termin ist (ersetzt die bisherige).
     """
     cal_id = _writable_id()
     events = _service().events()
@@ -329,27 +366,38 @@ def update_event(
             patch["location"] = location
         if description is not None:
             patch["description"] = description
+        before = set(_persons(ev))
+        if for_persons is not None:
+            patch["extendedProperties"] = {"private": {FOR_KEY: ",".join(p.strip() for p in for_persons if p.strip())}}
         if not patch:
             return "Nichts zu ändern angegeben."
         ev = events.patch(calendarId=cal_id, eventId=event_id, body=patch).execute()
     except HttpError as e:
         return _api_error(e)
     log.info("Termin geändert: %s", event_id)
-    return f"Geändert: {_confirm(ev)}"
+    after = _persons(ev)
+    changed = [p for p in after if p in before]
+    added = [p for p in after if p not in before]
+    note = _notify(changed, "📅 Termin geändert:", ev, config) if set(patch) - {"extendedProperties"} else ""
+    note += _notify(added, "📅 Ein Termin betrifft jetzt auch dich:", ev, config)
+    return f"Geändert: {_confirm(ev)}{note}"
 
 
-def delete_event(event_id: str) -> str:
+def delete_event(event_id: str, config: RunnableConfig = None) -> str:
     """Löscht einen Termin aus dem Kalender von Hans. Nur nach ausdrücklicher Bestätigung aufrufen.
+    Betroffene (for_persons) werden automatisch über die Absage informiert.
 
     Args:
         event_id: id des Termins (aus list_events).
     """
+    events = _service().events()
     try:
-        _service().events().delete(calendarId=_writable_id(), eventId=event_id).execute()
+        ev = events.get(calendarId=_writable_id(), eventId=event_id).execute()
+        events.delete(calendarId=_writable_id(), eventId=event_id).execute()
     except HttpError as e:
         return _api_error(e)
     log.info("Termin gelöscht: %s", event_id)
-    return f"Termin {event_id} gelöscht."
+    return f"Termin {event_id} gelöscht." + _notify(_persons(ev), "🗑️ Termin abgesagt:", ev, config)
 
 
 def check_availability(start_date: str, end_date: str, calendar_names: list[str]) -> str:
