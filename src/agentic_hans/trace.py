@@ -1,7 +1,7 @@
 """Forschungsprotokoll: eine Zeile pro Interaktion für die Fallstudie „Agent im Alltag“.
 
 data/research/turns.jsonl     eine Zeile pro Nachricht, Erinnerung oder Anruf
-data/research/feedback.jsonl  👍/👎, /fb <text> (zur letzten Antwort), /tagebuch <text>
+data/research/feedback.jsonl  Emoji-Reaktionen auf Hans' Nachrichten, /fb <text> (zur letzten Antwort), /tagebuch <text>
 
 Pro Interaktion: Art der Eingabe, Modelle (inkl. Einsprung des Ausweichmodells), Tool-Aufrufe mit Dauer und
 Fehlern, Kosten, Latenz, Prompt- und Code-Version. Inhalte (Text, Tool-Argumente, Antwort) nur mit
@@ -125,10 +125,10 @@ def last_turn_id(chat: str) -> str | None:
     return None
 
 
-def feedback(kind: str, actor: str | None, chat: str, text: str = "") -> None:
-    """kind: up | down | comment | diary"""
+def feedback(kind: str, actor: str | None, chat: str, text: str = "", turn: str | None = None) -> None:
+    """kind: up | down | reaction | comment | diary"""
     row = {"ts": datetime.now(TZ).isoformat(timespec="seconds"), "kind": kind, "actor": actor, "chat": chat,
-           "turn": last_turn_id(chat) if kind != "diary" else None, "text": text}
+           "turn": turn or (last_turn_id(chat) if kind != "diary" else None), "text": text}
     DIR.mkdir(parents=True, exist_ok=True)
     with _lock, FEEDBACK.open("a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")

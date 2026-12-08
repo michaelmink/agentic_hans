@@ -16,7 +16,7 @@ import logging
 import os
 import random
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,7 +45,10 @@ ALLOWLIST = {
 MAX_SENDS_PER_MINUTE = int(os.getenv("HANS_MAX_SENDS_PER_MINUTE", "5"))
 MIME_TYPES = hans_graph.MIME_TYPES
 RESET_COMMANDS = {"/neu", "/reset"}
-THUMBS = {"👍": "up", "👍🏻": "up", "👍🏼": "up", "👍🏽": "up", "👎": "down", "👎🏻": "down", "👎🏼": "down", "👎🏽": "down"}
+# Reaktionen auf Hans' Nachrichten → Feedback im Forschungsprotokoll
+REACTION_FEEDBACK = {"👍": "up", "👎": "down"}
+NO_REPLY = {"", "-", "–", "—"}
+STICKERS = ("stickerMessage", "lottieStickerMessage")
 # mirror = auf Sprachnachrichten per Sprache antworten, always = immer, off = nie
 VOICE_REPLY = os.getenv("HANS_VOICE_REPLY", "mirror")
 # längere Antworten (Listen, Termine) zusätzlich als Text, damit man Details nachlesen kann
@@ -56,6 +59,7 @@ client = NewAClient(str(DATA_DIR / "whatsapp.sqlite3"))
 agent = None  # wird in main() mit Checkpointer gebaut
 memory: AsyncSqliteSaver | None = None
 chats: dict[str, object] = {}  # chat_id → JID, damit Hans auch von sich aus schreiben kann (z. B. Anrufberichte)
+recent: OrderedDict[str, tuple[str, str | None]] = OrderedDict()  # Nachrichten-ID → (Text, Turn-ID), für Reaktionen
 family_chats: dict[str, str] = {}  # Name → chat_id (WhatsApp liefert teils LIDs statt Nummern)
 
 
@@ -68,6 +72,11 @@ class Incoming:
     media_path: Path | None = None
     media_type: str | None = None  # "audio" | "image" | "pdf"
     media_mime: str | None = None
+    message_id: str | None = None
+    reaction: str | None = None  # Emoji, wenn die Nachricht eine Reaktion ist
+    reaction_on_hans: bool = False
+    reaction_turn: str | None = None  # Turn der Hans-Nachricht, auf die reagiert wurde
+    ignore: bool = False
 
 
 # --- Sendebremse: schützt vor Endlosschleifen und damit vor einem Bann ---
@@ -94,6 +103,19 @@ def is_allowed(ev: MessageEv) -> bool:
 WRAPPERS = ("ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2", "documentWithCaptionMessage")
 
 
+def remember(message_id: str | None, text: str, turn_id: str | None = None) -> None:
+    if not message_id:
+        return
+    recent[message_id] = (text, turn_id)
+    while len(recent) > 500:
+        recent.popitem(last=False)
+
+
+def emoji_only(text: str) -> bool:
+    t = text.strip()
+    return 0 < len(t) <= 12 and not any(ch.isalnum() for ch in t)
+
+
 def unwrap(msg):
     """Packt selbstlöschende, einmal-ansehbare und PDF-mit-Bildunterschrift-Nachrichten aus."""
     for _ in range(3):
@@ -112,7 +134,26 @@ async def parse(c: NewAClient, ev: MessageEv) -> Incoming:
         sender=src.Sender.User,
         text=msg.conversation or msg.extendedTextMessage.text or None,
         sender_name=family_member(src.Sender.User, src.SenderAlt.User),
+        message_id=ev.Info.ID,
     )
+    if inc.text:
+        remember(ev.Info.ID, inc.text)
+
+    if msg.HasField("reactionMessage"):
+        r = msg.reactionMessage
+        if not r.text:  # Reaktion wurde entfernt
+            inc.ignore = True
+            return inc
+        target, turn_id = recent.get(r.key.ID, (None, None))
+        inc.reaction, inc.reaction_turn = r.text, turn_id
+        inc.reaction_on_hans = turn_id is not None or (target is not None and not r.key.fromMe)
+        whose = "deine" if inc.reaction_on_hans else "eine"
+        quoted = f": „{target[:300]}“" if target else " (Inhalt nicht mehr bekannt)"
+        inc.text = f"(Reaktion {r.text} auf {whose} Nachricht{quoted})"
+        return inc
+    if any(msg.HasField(f) for f in STICKERS):
+        inc.text = "(Sticker)"
+        return inc
 
     if msg.HasField("audioMessage"):
         media, inc.media_type, ext = msg.audioMessage, "audio", ".ogg"
@@ -154,7 +195,10 @@ async def handle(inc: Incoming) -> str:
         result = await agent.ainvoke(state, config, durability="exit")
     except GraphRecursionError:
         return "😵 Ich habe mich verheddert – bitte formuliere die Frage nochmal anders."
-    return result["messages"][-1].text or "🤷 Dazu fällt mir nichts ein."
+    answer = result["messages"][-1].text
+    if answer is None or (not answer.strip() and not (inc.reaction or emoji_only(inc.text or ""))):
+        return "🤷 Dazu fällt mir nichts ein."
+    return answer
 
 
 # --- Ausgang ---
@@ -169,7 +213,16 @@ async def send_reply(c: NewAClient, ev: MessageEv, text: str) -> None:
         log.warning("Sendebremse aktiv für %s – Antwort verworfen", ev.Info.MessageSource.Chat.User)
         return
     await _presence(c, ev, ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT)
-    await c.reply_message(text, ev)
+    resp = await c.reply_message(text, ev)
+    turn = trace.current.get()
+    remember(getattr(resp, "ID", None), text, turn.id if turn else None)
+
+
+async def send_reaction(c: NewAClient, ev: MessageEv, emoji: str) -> None:
+    """Mit einem Emoji auf die Nachricht des Nutzers reagieren (statt Text)."""
+    src = ev.Info.MessageSource
+    await asyncio.sleep(random.uniform(0.5, 1.5))
+    await c.send_message(src.Chat, await c.build_reaction(src.Chat, src.Sender, ev.Info.ID, emoji.strip()))
 
 
 async def send_voice_reply(c: NewAClient, ev: MessageEv, text: str) -> None:
@@ -220,6 +273,10 @@ async def on_paired(_: NewAClient, ev: PairStatusEv) -> None:
 
 @client.event(MessageEv)
 async def on_message(c: NewAClient, ev: MessageEv) -> None:
+    await process(c, ev)
+
+
+async def process(c: NewAClient, ev: MessageEv) -> None:
     src = ev.Info.MessageSource
     if src.IsFromMe or src.Chat.Server == "broadcast":
         return
@@ -241,13 +298,25 @@ async def on_message(c: NewAClient, ev: MessageEv) -> None:
     turn = None
     try:
         inc = await parse(c, ev)
+        if inc.ignore:
+            return
         if reply := study_command(inc):
             await send_reply(c, ev, reply)
             return
-        turn = trace.start(inc.media_type or "text", inc.sender_name, inc.chat_id, inc.text)
-        answer = await handle(inc)
+        if inc.reaction and inc.reaction_on_hans:
+            trace.feedback(REACTION_FEEDBACK.get(inc.reaction, "reaction"), inc.sender_name, inc.chat_id,
+                           inc.reaction, turn=inc.reaction_turn)
+        emoji = emoji_only(inc.text or "") or inc.text == "(Sticker)"
+        kind = "reaction" if inc.reaction else "emoji" if emoji else inc.media_type or "text"
+        turn = trace.start(kind, inc.sender_name, inc.chat_id, inc.text)
+        answer = (await handle(inc)).strip()
         voice = wants_voice(inc)
-        if voice:
+        if answer in NO_REPLY:
+            pass  # Hans hat entschieden, nichts zu sagen (z. B. auf ein ❤️)
+        elif kind in ("reaction", "emoji") and emoji_only(answer):
+            if kind == "emoji":  # auf eine Reaktion kann man nicht reagieren → dann lieber still
+                await send_reaction(c, ev, answer)
+        elif voice:
             await send_voice_reply(c, ev, answer)
         else:
             await send_reply(c, ev, answer)
@@ -265,9 +334,6 @@ def study_command(inc: Incoming) -> str | None:
     text = (inc.text or "").strip()
     if inc.media_type:
         return None
-    if text in THUMBS:
-        trace.feedback(THUMBS[text], inc.sender_name, inc.chat_id)
-        return "Danke! 🙏"
     for cmd, kind in (("/fb", "comment"), ("/tagebuch", "diary")):
         if text.lower().startswith(cmd + " ") or text.lower() == cmd:
             body = text[len(cmd):].strip()

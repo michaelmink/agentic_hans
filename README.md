@@ -111,7 +111,7 @@ Hans protokolliert jede Interaktion für eine Fallstudie (lokal in `data/researc
 
 - `turns.jsonl` – pro Nachricht/Erinnerung/Anruf: Eingabeart, Modelle, Einsprung des Ausweichmodells,
   Tool-Aufrufe (Dauer, Fehler), Kosten, Latenz, Prompt- und Code-Version; Inhalte nur mit `HANS_TRACE_CONTENT=true`
-- `feedback.jsonl` – im Chat: **👍 / 👎** (zur letzten Antwort), **/fb** *text*, **/tagebuch** *text*
+- `feedback.jsonl` – Emoji-Reaktionen auf Hans' Nachrichten (👍/👎/…), im Chat **/fb** *text*, **/tagebuch** *text*
 
 ## Ideen
 
