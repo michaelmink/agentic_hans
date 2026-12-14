@@ -173,7 +173,31 @@ def _title(ev: dict) -> str:
     return ev.get("summary", "(ohne Titel)")
 
 
+_unreachable: set[str] = set()  # Kalender, auf die Hans gerade keinen Zugriff hat (z. B. nicht freigegeben)
+
+
 def _fetch(cal_id: str, t_min: str, t_max: str) -> list[dict]:
+    """Termine eines Kalenders; ist er nicht erreichbar, leer statt Abbruch der ganzen Abfrage."""
+    try:
+        items = _fetch_all(cal_id, t_min, t_max)
+    except HttpError as e:
+        if e.resp.status not in (403, 404):
+            raise
+        if cal_id not in _unreachable:
+            log.warning("Kalender %s nicht erreichbar (HTTP %s) – übersprungen", cal_id, e.resp.status)
+        _unreachable.add(cal_id)
+        return []
+    _unreachable.discard(cal_id)
+    return items
+
+
+def _skipped(names: list[str]) -> str:
+    cals = calendars()
+    missing = [n for n in names if cals.get(n) in _unreachable]
+    return f"\n(Kein Zugriff auf: {', '.join(missing)} – Freigabe für Hans fehlt.)" if missing else ""
+
+
+def _fetch_all(cal_id: str, t_min: str, t_max: str) -> list[dict]:
     events = _service().events()
     req = events.list(calendarId=cal_id, timeMin=t_min, timeMax=t_max, singleEvents=True, maxResults=2500)
     items = []
@@ -239,7 +263,7 @@ def list_events(
         if not tagged:
             return f"Keine Termine zu {search!r} im Zeitraum."
     rows = [_format(name, ev) for name, ev in tagged]
-    return "\n".join(line for _, line in sorted(rows)) or "Keine Termine im Zeitraum."
+    return ("\n".join(line for _, line in sorted(rows)) or "Keine Termine im Zeitraum.") + _skipped(list(selected))
 
 
 def _writable_id() -> str:
