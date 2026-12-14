@@ -106,7 +106,7 @@ docker compose down             # stoppen
 ```
 
 **Umzug:** Auf dem alten Rechner Hans stoppen (`systemctl --user disable --now hans`), dann Repo, `.env`
-und `data/` auf den neuen kopieren (`data/whatsapp.sqlite3` ist die WhatsApp-Kopplung – nie zwei Hans
+und `data/` auf den neuen kopieren, dort `mkdir backups` (`data/whatsapp.sqlite3` ist die WhatsApp-Kopplung – nie zwei Hans
 gleichzeitig laufen lassen) und dort `docker compose up -d --build`.
 
 ## Betrieb

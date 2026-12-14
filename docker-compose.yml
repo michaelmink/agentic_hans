@@ -12,11 +12,12 @@ services:
     container_name: hans
     restart: unless-stopped
     init: true  # beendet cloudflared und Kindprozesse sauber
+    # create_host_path: false → fehlt .env/data/backups, bricht Compose ab, statt leere root-Ordner anzulegen
     volumes:
-      - ./data:/data
-      - ./backups:/backups
+      - {type: bind, source: ./data, target: /data, bind: {create_host_path: false}}
+      - {type: bind, source: ./backups, target: /backups, bind: {create_host_path: false}}
       # Zugangsdaten nur lesend; Hans lädt sie selbst (python-dotenv, Werte wie gehabt)
-      - ./.env:/app/.env:ro
+      - {type: bind, source: ./.env, target: /app/.env, read_only: true, bind: {create_host_path: false}}
     read_only: true
     tmpfs:
       - /tmp
