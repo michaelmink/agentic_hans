@@ -1,0 +1,30 @@
+# Start:   GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
+# Logs:    docker compose logs -f
+# QR-Code (Erstkopplung): docker compose logs -f hans
+services:
+  hans:
+    build:
+      context: .
+      args:
+        UID: ${UID:-1000}
+        GIT_SHA: ${GIT_SHA:-?}
+    image: agentic-hans
+    container_name: hans
+    restart: unless-stopped
+    init: true  # beendet cloudflared und Kindprozesse sauber
+    volumes:
+      - ./data:/data
+      - ./backups:/backups
+      # Zugangsdaten nur lesend; Hans lädt sie selbst (python-dotenv, Werte wie gehabt)
+      - ./.env:/app/.env:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /home/hans/.cache
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}

@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+data/
+backups/
+.venv/
+.git/
+openclaw_old/
+**/__pycache__/
+*.json
+!package.json

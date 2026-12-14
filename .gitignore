@@ -220,3 +220,6 @@ __marimo__/
 
 # Hans: WhatsApp-Sitzung (wie ein Passwort!) und empfangene Medien
 data/
+
+# Container-Backups
+backups/

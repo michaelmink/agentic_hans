@@ -38,6 +38,8 @@ _lock = threading.Lock()
 
 
 def _code_version() -> str:
+    if v := os.getenv("HANS_CODE_VERSION"):  # im Container gibt es kein .git
+        return v
     try:
         root = Path(__file__).resolve().parents[2]
         sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root, capture_output=True,

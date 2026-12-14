@@ -94,12 +94,27 @@ und Anweisungen im Prompt.
    `loginctl enable-linger $USER`. Beim ersten Start QR-Code im Log mit Hans' Handy scannen
    (WhatsApp → Verknüpfte Geräte).
 
+## Docker (z. B. Raspberry Pi)
+
+`Dockerfile` + `docker-compose.yml`: läuft als normaler Benutzer, Dateisystem schreibgeschützt außer `data/`
+und `backups/`, `.env` nur lesend eingebunden, cloudflared im Image. Braucht ein **64-Bit**-OS (arm64).
+
+```bash
+GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
+docker compose logs -f          # Logs (beim allerersten Start: QR-Code zum Koppeln)
+docker compose down             # stoppen
+```
+
+**Umzug:** Auf dem alten Rechner Hans stoppen (`systemctl --user disable --now hans`), dann Repo, `.env`
+und `data/` auf den neuen kopieren (`data/whatsapp.sqlite3` ist die WhatsApp-Kopplung – nie zwei Hans
+gleichzeitig laufen lassen) und dort `docker compose up -d --build`.
+
 ## Betrieb
 
 | Befehl | Zweck |
 |---|---|
-| `systemctl --user restart hans` | neu starten (nach Code- oder `.env`-Änderungen) |
-| `journalctl --user -u hans -f` | Logs live |
+| `systemctl --user restart hans` / `docker compose restart` | neu starten (nach Code- oder `.env`-Änderungen) |
+| `journalctl --user -u hans -f` / `docker compose logs -f` | Logs live |
 | `uv run python -m agentic_hans.tools.costs [heute\|woche\|monat\|gesamt]` | Kostenübersicht |
 | `uv run python -m agentic_hans.maintenance backup` | Backup jetzt (sonst nachts 3:30 nach `~/hans-backups`) |
 | `uv run python -m agentic_hans.tools.notes [suche]` · `…tools.reminders` | Notizen / Erinnerungen ansehen |
