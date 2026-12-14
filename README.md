@@ -82,9 +82,11 @@ und Anweisungen im Prompt.
 ## Einrichtung
 
 1. `uv sync`, `.env.example` → `.env` kopieren und ausfüllen (API-Keys, Allowlist, Familie).
-2. **Google-Kalender:** OAuth-Client „Desktop app“ → `GOOGLE_CLIENT_ID/SECRET`, dann
-   `uv run python -m agentic_hans.tools.calendar auth` (gibt Link aus; danach `auth '<URL aus der Adressleiste>'`).
-   App unter „Audience“ auf *In production*, sonst läuft der Login nach 7 Tagen ab.
+2. **Google-Kalender:** In der Cloud Console ein **Dienstkonto** anlegen, JSON-Schlüssel erzeugen und als eine
+   Zeile in `GOOGLE_SERVICE_ACCOUNT_JSON` eintragen. Jeden Kalender mit der E-Mail des Dienstkontos teilen
+   („Alle Termindetails sehen“, den Hans-Kalender mit „Änderungen an Terminen vornehmen“) und seine ID in
+   `HANS_CALENDAR_ALIASES` eintragen. Kein Login, nichts läuft ab.
+   (Alternativ OAuth: `uv run python -m agentic_hans.tools.calendar auth` – im Status *Testing* nur 7 Tage gültig.)
 3. **Telefon (optional):** Twilio-Konto, eigene Nummer als *Verified Caller ID* (nur ausgehend) oder
    Twilio-Nummer; `TWILIO_*` in die `.env`; `cloudflared` nach `~/.local/bin/`. Ohne `HANS_PUBLIC_URL`
    startet Hans selbst einen Schnelltunnel. Prüfen: `uv run python -m agentic_hans.tools.calls check`

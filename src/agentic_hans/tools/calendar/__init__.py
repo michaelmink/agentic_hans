@@ -5,9 +5,12 @@ Einmalige Anmeldung:   uv run python -m agentic_hans.tools.calendar auth  (zweis
 Kalender auflisten:    uv run python -m agentic_hans.tools.calendar list
 Termine testen:        uv run python -m agentic_hans.tools.calendar today
 
-Benötigt in .env GOOGLE_CLIENT_ID und GOOGLE_CLIENT_SECRET (OAuth-Client
-„Desktop app“ aus der Google Cloud Console). `auth` schreibt GOOGLE_REFRESH_TOKEN
-in die .env; daraus holt Hans sich bei Bedarf selbst neue Zugriffstoken.
+Zugang (in .env), bevorzugt:
+  GOOGLE_SERVICE_ACCOUNT_JSON  Schlüssel eines Dienstkontos. Die Kalender werden mit dessen E-Mail-Adresse
+                               geteilt (Hans-Kalender mit Schreibrecht). Kein Login, nichts läuft ab.
+                               Freigegebene Kalender erscheinen nicht in der Kalenderliste des Dienstkontos –
+                               Hans nimmt die IDs aus HANS_CALENDAR_ALIASES.
+Alternativ OAuth: GOOGLE_CLIENT_ID/SECRET + GOOGLE_REFRESH_TOKEN (per `auth`, bei „Testing“ nur 7 Tage gültig).
 """
 
 import json
@@ -19,6 +22,7 @@ from functools import cache
 from urllib.parse import parse_qs, urlparse
 
 from dotenv import set_key
+from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
@@ -53,8 +57,13 @@ def _client() -> tuple[str | None, str | None]:
     return os.getenv("GOOGLE_CLIENT_ID"), os.getenv("GOOGLE_CLIENT_SECRET")
 
 
+def _service_account_info() -> dict | None:
+    raw = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+    return json.loads(raw) if raw else None
+
+
 def available() -> bool:
-    return all(_client()) and bool(os.getenv("GOOGLE_REFRESH_TOKEN"))
+    return bool(_service_account_info()) or (all(_client()) and bool(os.getenv("GOOGLE_REFRESH_TOKEN")))
 
 
 def _flow(**kwargs) -> InstalledAppFlow:
@@ -117,6 +126,11 @@ def _service():
 
 
 def _build_service():
+    if info := _service_account_info():
+        creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/calendar"]
+        )
+        return build("calendar", "v3", credentials=creds, cache_discovery=False)
     client_id, client_secret = _client()
     refresh_token = os.getenv("GOOGLE_REFRESH_TOKEN")
     if not (client_id and client_secret and refresh_token):
@@ -131,7 +145,11 @@ def _build_service():
 def calendars() -> dict[str, str]:
     """Anzeigename → Kalender-ID für alle Kalender, die das Konto sieht."""
     items = _service().calendarList().list().execute().get("items", [])
-    return {ALIASES.get(c["id"], c.get("summaryOverride") or c["summary"]): c["id"] for c in items}
+    found = {ALIASES.get(c["id"], c.get("summaryOverride") or c["summary"]): c["id"] for c in items}
+    if _service_account_info():
+        # mit dem Dienstkonto geteilte Kalender stehen nicht in dessen Liste → aus HANS_CALENDAR_ALIASES
+        found.update({name: cal_id for cal_id, name in ALIASES.items()})
+    return found
 
 
 def _format(name: str, ev: dict) -> tuple[str, str]:
