@@ -157,10 +157,14 @@ def _format(name: str, ev: dict) -> tuple[str, str]:
     if "T" in start:
         dt = datetime.fromisoformat(start).astimezone(TZ)
         end = datetime.fromisoformat(ev["end"]["dateTime"]).astimezone(TZ)
-        when = f"{dt:%H:%M}–{end:%H:%M} Uhr"
+        if end - dt < timedelta(days=1):
+            when = f"{dt:%H:%M}–{end:%H:%M} Uhr"
+        else:  # mehrtägig: Ende mit Tag nennen, sonst sähe es aus wie ein Termin nur am ersten Tag
+            when = f"{dt:%H:%M} Uhr bis {WEEKDAYS[end.weekday()]}, {end:%d.%m.%Y} {end:%H:%M} Uhr"
     else:
         dt = datetime.fromisoformat(start)
-        when = "ganztägig"
+        last = date.fromisoformat(ev["end"]["date"]) - timedelta(days=1)  # Google zählt das Ende exklusiv
+        when = "ganztägig" if last <= dt.date() else f"ganztägig bis {WEEKDAYS[last.weekday()]}, {last:%d.%m.%Y}"
     line = f"{name}: {WEEKDAYS[dt.weekday()]}, {dt:%d.%m.%Y} – {when} {_title(ev)}"
     if loc := ev.get("location"):
         line += f" ({loc})"
@@ -467,7 +471,16 @@ def check_availability(start_date: str, end_date: str, calendar_names: list[str]
             if "dateTime" in ev["start"]:
                 b = datetime.fromisoformat(ev["start"]["dateTime"]).astimezone(TZ)
                 e = datetime.fromisoformat(ev["end"]["dateTime"]).astimezone(TZ)
-                busy.setdefault(b.date(), []).append((b, e))
+                # auf jeden berührten Tag verteilen – sonst gälten die Folgetage mehrtägiger Termine als frei
+                d = b.date()
+                while d <= e.date():
+                    midnight = datetime.combine(d, time.min, TZ)
+                    part = (max(b, midnight), min(e, midnight + timedelta(days=1)))
+                    if part[1] - part[0] >= timedelta(days=1):
+                        all_day.add(d)
+                    elif part[0] < part[1] or b == e:
+                        busy.setdefault(d, []).append(part)
+                    d += timedelta(days=1)
             else:
                 d, end = date.fromisoformat(ev["start"]["date"]), date.fromisoformat(ev["end"]["date"])
                 while d < end:
@@ -485,7 +498,8 @@ def check_availability(start_date: str, end_date: str, calendar_names: list[str]
                     merged[-1][1] = max(merged[-1][1], e)
                 else:
                     merged.append([b, e])
-            lines.append(f"{label}: belegt " + ", ".join(f"{b:%H:%M}–{e:%H:%M}" for b, e in merged))
+            lines.append(f"{label}: belegt " + ", ".join(
+                f"{b:%H:%M}–{'24:00' if e.date() > d else f'{e:%H:%M}'}" for b, e in merged))
         else:
             lines.append(f"{label}: frei")
         d += timedelta(days=1)
