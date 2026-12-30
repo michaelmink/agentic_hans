@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import secrets
+import threading
 from datetime import date, datetime, time, timedelta
 from typing import Awaitable, Callable, Literal
 
@@ -38,6 +39,11 @@ def available() -> bool:
     return calendar.available() and bool(FAMILY_PHONES)
 
 
+# Tool-Aufrufe laufen parallel in Threads (z. B. fünf Erinnerungen auf einmal): Laden, Ändern und Speichern
+# gehören unter eine Sperre – sonst überschreiben sie sich gegenseitig oder stolpern über die Zwischendatei.
+_lock = threading.Lock()
+
+
 def _load() -> list[dict]:
     try:
         return json.loads(FILE.read_text())
@@ -50,6 +56,11 @@ def _save(items: list[dict]) -> None:
     tmp = FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1))
     tmp.replace(FILE)
+
+
+def _add(r: dict) -> None:
+    with _lock:
+        _save([*_load(), r])
 
 
 def _start(ev: dict) -> datetime:
@@ -124,7 +135,7 @@ def set_reminder(
     when = _fire_at(r, ev)
     if when < datetime.now(TZ):
         return f"Der Erinnerungszeitpunkt ({when:%d.%m. %H:%M}) liegt schon in der Vergangenheit."
-    _save(_load() + [r])
+    _add(r)
     log.info("Erinnerung %s: %s am %s an %s per %s", r["id"], r["title"], when, names, channel)
     return (f"Erinnerung eingestellt (id {r['id']}): {calendar._format(name, ev)[1]} – "
             f"{WEEKDAYS[when.weekday()]}, {when:%d.%m. %H:%M} Uhr per {channel} an {', '.join(names)}.")
@@ -148,11 +159,12 @@ def delete_reminder(reminder_id: str) -> str:
     Args:
         reminder_id: id aus list_reminders.
     """
-    items = _load()
-    rest = [r for r in items if r["id"] != reminder_id]
-    if len(rest) == len(items):
-        return f"Keine Erinnerung mit id {reminder_id!r}."
-    _save(rest)
+    with _lock:
+        items = _load()
+        rest = [r for r in items if r["id"] != reminder_id]
+        if len(rest) == len(items):
+            return f"Keine Erinnerung mit id {reminder_id!r}."
+        _save(rest)
     return "Erinnerung gelöscht."
 
 
@@ -234,13 +246,14 @@ async def check_once(now: datetime | None = None) -> None:
         else:
             log.info("Erinnerung %s verpasst (fällig %s) – verworfen", r["id"], when)
     # in der Zwischenzeit neu angelegte Erinnerungen nicht überschreiben
-    current = _load()
     done = {r["id"] for r in items} - {r["id"] for r in keep}
     checked = {r["id"]: r.get("next_check") for r in keep}
-    for r in current:
-        if r["id"] in checked:
-            r["next_check"] = checked[r["id"]]
-    _save([r for r in current if r["id"] not in done])
+    with _lock:
+        current = _load()
+        for r in current:
+            if r["id"] in checked:
+                r["next_check"] = checked[r["id"]]
+        _save([r for r in current if r["id"] not in done])
 
 
 async def run() -> None:
