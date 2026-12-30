@@ -1,0 +1,40 @@
+[project]
+name = "agentic-hans"
+version = "0.1.0"
+description = "HANS – persönlicher KI-Assistent über WhatsApp (neonize + LangGraph)"
+readme = "README.md"
+authors = [
+    { name = "michi" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "aiohttp>=3.14.5",
+    "bring-api>=1.2.0",
+    "google-api-python-client>=2.202.0",
+    "google-auth-oauthlib>=1.5.0",
+    "google-genai>=3.6.1",
+    "langchain>=1.5.2",
+    "langchain-anthropic>=1.7.13",
+    "langchain-google-genai>=4.5.3",
+    "langchain-openai>=1.8.5",
+    "langgraph>=1.2.24",
+    "langgraph-checkpoint-sqlite>=3.1.3",
+    "neonize>=0.12.4",
+    "numpy>=2.5.5",
+    "openai>=3.60.0",
+    "python-dotenv>=1.2.4",
+    "soundfile>=0.14.0",
+    "twilio>=9.14.0",
+]
+
+[project.scripts]
+agentic-hans = "agentic_hans:main"
+
+[build-system]
+requires = ["uv_build>=0.12.7,<0.13.0"]
+build-backend = "uv_build"
+
+# Privates Projekt: PyPI vor dem Firmen-Artifactory aus ~/.config/uv/uv.toml abfragen
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"

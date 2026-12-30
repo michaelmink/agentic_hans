@@ -1,0 +1,31 @@
+# Start:   GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
+# Logs:    docker compose logs -f
+# QR-Code (Erstkopplung): docker compose logs -f hans
+services:
+  hans:
+    build:
+      context: .
+      args:
+        UID: ${UID:-1000}
+        GIT_SHA: ${GIT_SHA:-?}
+    image: agentic-hans
+    container_name: hans
+    restart: unless-stopped
+    init: true  # beendet cloudflared und Kindprozesse sauber
+    # create_host_path: false → fehlt .env/data/backups, bricht Compose ab, statt leere root-Ordner anzulegen
+    volumes:
+      - {type: bind, source: ./data, target: /data, bind: {create_host_path: false}}
+      - {type: bind, source: ./backups, target: /backups, bind: {create_host_path: false}}
+      # Zugangsdaten nur lesend; Hans lädt sie selbst (python-dotenv, Werte wie gehabt)
+      - {type: bind, source: ./.env, target: /app/.env, read_only: true, bind: {create_host_path: false}}
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /home/hans/.cache
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}

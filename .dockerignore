@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+data/
+backups/
+.venv/
+.git/
+**/__pycache__/
+*.json
+!package.json
