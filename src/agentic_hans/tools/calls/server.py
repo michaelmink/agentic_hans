@@ -35,7 +35,8 @@ CALL_MD = Path(__file__).with_name("call_prompt.md")
 # Ausgehender Anruf: Während es klingelt, verbindet sich Hans schon mit Gemini und lässt die Vorstellung
 # vorab als Audio erzeugen. Nach dem Abnehmen misst er die Lautstärke selbst und spielt sie ab, sobald das
 # Gegenüber kurz Luft holt (bzw. gar nichts sagt) – ohne erst auf Gemini zu warten.
-INTRO_AFTER_SILENCE = 1.0  # s ohne Ton nach dem Abnehmen
+# s ohne Ton nach dem Abnehmen. Bei 1,0 s fing Hans genau gleichzeitig mit dem „Hallo“ des Gegenübers an.
+INTRO_AFTER_SILENCE = 1.5
 # s Pause nach dem Gruß des Gegenübers. Kürzer, und Hans redet in „Praxis Huber … Schmidt, guten Tag“ hinein.
 INTRO_AFTER_HELLO = 0.6
 # Wird Hans in den ersten Sekunden der Vorstellung unterbrochen, war das Gegenüber noch nicht fertig:
@@ -51,6 +52,14 @@ END_SENSITIVITY, END_OF_SPEECH_MS = types.EndSensitivity.END_SENSITIVITY_LOW, 50
 # Mitschrift: ohne Sprachangabe rät die Erkennung bei kurzen Äußerungen oft falsch („Alô“, „Hello“ statt „Hallo“);
 # die Wortliste (Hans, Namen der Familie) hilft bei Eigennamen
 TRANSCRIPTION = types.AudioTranscriptionConfig(language_codes=["de-DE"], custom_vocabulary=VOCABULARY)
+MAX_BOOKINGS = 1  # so viele Termine darf Hans in einem Gespräch mit Fremden eintragen
+# Verstummt Hans mitten im Beitrag, ohne dass das Gegenüber etwas gesagt hat (Gemini meldet eine Unterbrechung bei
+# stiller Leitung oder liefert nicht weiter), und bleibt es danach so lange still, bekommt er einen Anstoß – sonst
+# schweigen beide, bis das Gegenüber „bist du noch da?“ fragt. Nach echten Unterbrechungen hat das Gegenüber das Wort.
+STALL_AFTER = 2.5
+DELIVERY_GAP = 1.5  # s ohne Ton mitten im Beitrag, ohne dass Gemini ihn abgeschlossen hat = Lieferung abgerissen
+STALL_HINT = ("(Du bist mitten im Satz verstummt, und seitdem sagt dein Gegenüber nichts. Sag deinen letzten Satz "
+              "noch einmal kurz und vollständig.)")
 HANG_UP = types.FunctionDeclaration(
     name="hang_up",
     description="Legt auf. Erst aufrufen, nachdem du dich verabschiedet hast.",
@@ -105,21 +114,41 @@ async def status(request: web.Request) -> web.Response:
     return web.Response(text="ok")
 
 
-def _live_tools(session: calls.CallSession) -> tuple[list, dict, list]:
-    """Familie am Telefon: alle Hans-Tools. Fremde (ausgehende Anrufe): nur frei/belegt + Termin eintragen –
-    so kann Hans private Inhalte gar nicht erst verraten, egal wie geschickt gefragt wird."""
-    skills = [s for s in hans_tools.load() if s.name != calls.NAME]
-    if session.direction == "outbound" and not session.family:
-        from langchain_core.tools import tool
+def _stranger(session: calls.CallSession) -> bool:
+    """Gegenüber gehört nicht zur Familie (eingehend kommt nur die Allowlist durch)."""
+    return session.direction == "outbound" and not session.family
 
+
+def _live_tools(session: calls.CallSession) -> tuple[list, dict, list]:
+    """Familie am Telefon: alle Hans-Tools außer call_phone, dazu frühere Telefonate mit genau dieser Person
+    nachlesen. Fremde (ausgehende Anrufe): gar keine Tools – außer der Auftrag ist eine Terminvereinbarung,
+    dann frei/belegt + Termin eintragen (höchstens MAX_BOOKINGS, siehe _run_tools). So kann Hans private Inhalte
+    nicht verraten und sich keine Einträge unterschieben lassen, egal wie geschickt gefragt wird."""
+    from langchain_core.tools import tool
+
+    skills = [s for s in hans_tools.load() if s.name != calls.NAME]
+    if _stranger(session):
         from agentic_hans.tools import calendar
 
-        skills = [s for s in skills if s.name == calendar.NAME]
+        booking = session.may_book and any(s.name == calendar.NAME for s in skills)
         by_name = {t.name: t for t in (tool(calendar.check_availability, parse_docstring=True),
-                                       tool(calendar.create_event, parse_docstring=True))} if skills else {}
+                                       tool(calendar.create_event, parse_docstring=True))} if booking else {}
         skills = []  # Kalender-Anweisungen beziehen sich auf list_events & Co.
     else:
         by_name = {t.name: t for s in skills for t in s.tools}
+
+
+        def get_call_result(call_id: str | None = None) -> str:
+            """Liest deine früheren Telefonate mit der Person, mit der du gerade sprichst.
+
+            Args:
+                call_id: Leer = Übersicht der letzten Telefonate mit dieser Person und die letzten drei im Wortlaut.
+                    Mit call_id = die ganze Mitschrift eines älteren Telefonats aus der Übersicht.
+            """
+            # die jüngsten gleich mitliefern: ein Aufruf statt zwei, also weniger Stille am Telefon
+            return calls.call_results(call_id, number=session.number, full=3)
+
+        by_name["get_call_result"] = tool(get_call_result, parse_docstring=True)
     decls = [
         types.FunctionDeclaration(name=t.name, description=t.description,
                                   parameters_json_schema=t.tool_call_schema.model_json_schema())
@@ -130,7 +159,7 @@ def _live_tools(session: calls.CallSession) -> tuple[list, dict, list]:
 
 def _system_prompt(session: calls.CallSession, skills) -> str:
     now = datetime.now(TZ)
-    parts = [persona(), *(s.instructions for s in skills if s.instructions),
+    parts = [persona(family=not _stranger(session)), *(s.instructions for s in skills if s.instructions),
              CALL_MD.read_text().strip().replace("{on_behalf_of}", calls.ON_BEHALF_OF)]
     if session.direction == "outbound" and session.family:
         parts.append(f"## Dieses Gespräch\nDu hast {session.family} angerufen (Familie, kein Fremder – "
@@ -138,8 +167,12 @@ def _system_prompt(session: calls.CallSession, skills) -> str:
                      f"Anlass: {session.task}\nDetails: {session.details or '–'}\n"
                      f"Begrüße {session.family} locker mit Namen und komm direkt zum Anlass.")
     elif session.direction == "outbound":
+        booking = ("Du darfst in diesem Gespräch genau einen Termin eintragen: den, um den es im Auftrag geht."
+                   if session.may_book else
+                   "In diesem Gespräch kannst du weder den Kalender prüfen noch etwas eintragen – dafür hast du hier "
+                   "keine Tools. Die Regeln zu Terminen oben gelten diesmal nicht.")
         parts.append(f"## Dein Auftrag für dieses Gespräch\nDu hast {session.number} angerufen.\n"
-                     f"Auftrag: {session.task}\nDetails: {session.details or '–'}")
+                     f"Auftrag: {session.task}\nDetails: {session.details or '–'}\n{booking}")
     else:
         who = session.family or "Ein Familienmitglied"
         parts.append(f"## Dieses Gespräch\n{who} ruft dich an. Sprich wie im Chat.")
@@ -189,6 +222,7 @@ class _Live:
     intro_text: str = ""
     intro_done: asyncio.Event = field(default_factory=asyncio.Event)
     codec: audio.Codec = field(default_factory=audio.Codec)
+    bookings_left: int | None = None  # None = unbegrenzt (Familie)
 
 
 async def _open(session: calls.CallSession) -> _Live:
@@ -207,7 +241,7 @@ async def _open(session: calls.CallSession) -> _Live:
     )
     client = genai.Client(http_options=types.HttpOptions(api_version="v1beta"))
     cm = client.aio.live.connect(model=calls.MODEL, config=config)
-    return _Live(cm, await cm.__aenter__(), by_name)
+    return _Live(cm, await cm.__aenter__(), by_name, bookings_left=MAX_BOOKINGS if _stranger(session) else None)
 
 
 async def _close(lv: _Live) -> None:
@@ -221,15 +255,21 @@ async def _run_tools(lv: _Live, msg, session: calls.CallSession) -> bool:
     for fc in msg.tool_call.function_calls:
         if fc.name == "hang_up":
             hang_up, result = True, "Wird aufgelegt."
+        elif fc.name == "create_event" and lv.bookings_left == 0:
+            result = ("Nicht eingetragen: In diesem Gespräch darfst du nur einen Termin eintragen, und der steht "
+                      "schon. Sag dem Gegenüber, dass du den Wunsch weitergibst.")
         elif tool := lv.by_name.get(fc.name):
             log.info("Telefon-Tool %s(%s)", fc.name, fc.args)
             try:
                 result = str(await tool.ainvoke(fc.args or {}))
+                if fc.name == "create_event" and lv.bookings_left and result.startswith("Angelegt"):
+                    lv.bookings_left -= 1
             except Exception as e:
                 result = f"Fehler: {e}"
         else:
-            result = f"Unbekanntes Tool {fc.name}"
-        session.transcript.append(f"[{fc.name}] {result[:300]}")
+            result = f"Das Tool {fc.name} gibt es in diesem Gespräch nicht – sag ehrlich, dass du das hier nicht kannst."
+        # einzeilig: nachgelesene alte Mitschriften brächten sonst eigene „Hans:“-Zeilen in diese Mitschrift
+        session.transcript.append(f"[{fc.name}] {' | '.join(result[:300].split(chr(10)))}")
         responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response={"result": result}))
     await lv.live.send_tool_response(function_responses=responses)
     return hang_up
@@ -335,28 +375,43 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
     intro_playing, intro_started, intro_mark, intro_restarts, intro_cut = False, 0.0, "", 0, False
     intro_over = asyncio.Event()  # Vorstellung zu Ende abgespielt oder abgebrochen
     hang_up_requested = False
+    play_until = 0.0  # bis dahin spielt Twilio, was Hans schon geschickt hat
+    cut_at: float | None = None  # Hans ist mitten im Beitrag verstummt und hat seither nicht wieder gesprochen
+    answering, in_tool = False, False  # Hans' Beitrag läuft gerade; ein Tool wird gerade ausgeführt
 
     rec = session.recording
+
+    def note(text: str, count: str | None = None) -> None:
+        """Technischen Ablauf mit Zeitpunkt mitschreiben (landet als .log neben der Mitschrift)."""
+        session.events.append(f"{loop.time() - t_start:7.1f} s  {text}")
+        if count:
+            session.stats[count] = session.stats.get(count, 0) + 1
 
     async def send_twilio(event: dict) -> None:
         if not ws.closed:
             await ws.send_json({"streamSid": stream_sid, **event})
 
     async def play(ulaw: bytes) -> None:
+        nonlocal play_until
+        play_until = max(loop.time(), play_until) + len(ulaw) / 8000
         if rec:
             rec.hans(ulaw)
         await send_twilio({"event": "media", "media": {"payload": base64.b64encode(ulaw).decode()}})
 
-    async def stop_playing() -> None:
+    async def stop_playing() -> float:
+        """Wiedergabe abbrechen; gibt zurück, wie viele Sekunden Ton dadurch ungehört bleiben."""
+        nonlocal play_until
+        dropped, play_until = max(0.0, play_until - loop.time()), loop.time()
         if rec:
             rec.clear()
         await send_twilio({"event": "clear"})
+        return dropped
 
     async def to_gemini(pcm: bytes) -> None:
         await live.send_realtime_input(audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000"))
 
     async def phone_to_gemini() -> None:
-        nonlocal intro_playing, intro_cut
+        nonlocal intro_playing, intro_cut, answering, cut_at
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 break
@@ -376,6 +431,7 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
                     intro_playing, intro_cut = False, True
                     await stop_playing()
                     played = loop.time() - intro_started
+                    note(f"Vorstellung nach {played:.1f} s vom Gegenüber unterbrochen")
                     if played < INTRO_RESTART_WINDOW and intro_restarts < INTRO_RESTARTS:
                         # das Gegenüber war mit seinem Gruß noch nicht fertig: ausreden lassen, dann von vorn.
                         # Gemini erfährt davon nichts – für es ist die Vorstellung einmal ganz gesagt.
@@ -393,6 +449,17 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
                     await to_gemini(pcm)
                 elif intro_playing:
                     held.append(pcm)
+                now = loop.time()
+                if answering and not in_tool and now - play_until > DELIVERY_GAP:
+                    answering, cut_at = False, play_until
+                    note("Lieferung abgerissen: kein Ton mehr, aber Gemini hat den Beitrag nicht abgeschlossen", "stalls")
+                    log.warning("Gemini liefert mitten im Beitrag nicht weiter")
+                if (cut_at is not None and not in_tool and not hang_up_requested
+                        and now - max(cut_at, voice["last"]) >= STALL_AFTER):
+                    cut_at = None
+                    note("Stille nach dem Abbruch – Hans bekommt einen Anstoß", "nudges")
+                    log.info("Stille nach Abbruch – Hans soll seinen Satz wiederholen")
+                    await live.send_realtime_input(text=STALL_HINT)
             elif event == "mark" and intro_playing and data["mark"]["name"] == intro_mark:
                 # zu Ende abgespielt. Hat das Gegenüber in den letzten Silben schon angesetzt, soll Gemini
                 # den Satzanfang mithören.
@@ -408,9 +475,9 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
                 break
 
     async def gemini_to_phone() -> None:
-        nonlocal hang_up_requested
+        nonlocal hang_up_requested, answering, cut_at, in_tool, play_until
         said, spoken = "", ""
-        answering, turn_ended = False, t_start  # Hans antwortet gerade; Ende seines letzten Beitrags
+        turn_ended = t_start  # Ende von Hans' letztem Beitrag
         if lv.prepared:
             await lv.intro_done.wait()  # bis dahin liest _collect_intro die Antworten
         while True:
@@ -419,12 +486,27 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
                     usage.record_gemini("Telefon", calls.MODEL, msg.usage_metadata)
                 if msg.tool_call:
                     hans_speaking.set()
-                    hang_up_requested = await _run_tools(lv, msg, session) or hang_up_requested
+                    in_tool, t_tool = True, loop.time()
+                    try:
+                        hang_up_requested = await _run_tools(lv, msg, session) or hang_up_requested
+                    finally:
+                        in_tool = False
+                    note(f"Tool {', '.join(fc.name for fc in msg.tool_call.function_calls)} ({loop.time() - t_tool:.1f} s)")
+                    cut_at, play_until = None, max(play_until, loop.time())  # danach spricht Gemini von selbst weiter
                 sc = msg.server_content
                 if not sc:
                     continue
                 if sc.interrupted:  # Gegenüber redet dazwischen → Ansage sofort abbrechen
-                    await stop_playing()
+                    heard = loop.time() - voice["last"] < 0.6
+                    dropped = await stop_playing()
+                    note(f"unterbrochen – Gegenüber hörbar: {'ja' if heard else 'NEIN'}, {dropped:.1f} s Ton verworfen",
+                         "interrupted" if heard else "interrupted_silent")
+                    if not heard:
+                        cut_at = loop.time()
+                        log.warning("Gemini meldet eine Unterbrechung, aber auf der Leitung war es still")
+                        if said:  # sonst klebt der abgebrochene Satz in der Mitschrift am nächsten
+                            session.transcript.append(f"Hans: {said.strip()} (verstummt)")
+                            said = ""
                 if sc.model_turn:
                     for part in sc.model_turn.parts or []:
                         if part.inline_data and part.inline_data.data:
@@ -433,11 +515,16 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
                                 session.first_audio_s = session.first_audio_s or round(loop.time() - t_start, 2)
                                 log.info("Hans spricht nach %.1f s", loop.time() - t_start)
                             if not answering:
-                                answering = True
+                                answering, cut_at = True, None
                                 if voice["last"] > turn_ended:  # Antwortpause, wie das Gegenüber sie erlebt
                                     session.reply_latency.append(round(loop.time() - voice["last"], 2))
                                     log.info("Antwort %.1f s nach dem letzten Wort des Gegenübers",
                                              session.reply_latency[-1])
+                                    note(f"Hans beginnt ({session.reply_latency[-1]:.1f} s nach dem Gegenüber)")
+                                else:
+                                    note("Hans beginnt")
+                            elif loop.time() - play_until > 0.2:
+                                note(f"Lieferlücke: {loop.time() - play_until:.1f} s ohne Ton mitten im Beitrag", "gaps")
                             await play(lv.codec.to_phone(part.inline_data.data))
                 if sc.input_transcription and sc.input_transcription.text:
                     if said:
@@ -452,6 +539,7 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
                 if sc.turn_complete or sc.interrupted:
                     answering, turn_ended = False, loop.time()
                 if sc.turn_complete:
+                    note("Beitrag abgeschlossen")
                     for who, text in (("Gegenüber", spoken), ("Hans", said)):
                         if text.strip():
                             session.transcript.append(f"{who}: {text.strip()}")
@@ -498,6 +586,7 @@ async def _bridge(ws: web.WebSocketResponse, stream_sid: str, session: calls.Cal
             held.clear()
             intro_over.clear()
             intro_mark, intro_started, intro_playing, intro_cut = f"intro{intro_restarts}", loop.time(), True, False
+            note("Vorstellung beginnt" + (" von vorn" if intro_restarts else ""))
             sent = 0
             # abspielen, was schon da ist, und den Rest nachschieben, sobald Gemini ihn liefert
             while intro_playing and not (lv.intro_done.is_set() and sent >= len(lv.intro)):
@@ -562,6 +651,8 @@ async def _finish(session: calls.CallSession, not_reached: str | None = None) ->
                 log.info("Aufnahme: %s", path.with_suffix(".flac").name)
         except Exception as e:
             log.warning("Aufnahme nicht gespeichert: %s: %s", type(e).__name__, e)
+    if session.events:
+        path.with_suffix(".log").write_text("\n".join(session.events) + "\n")
     turn = trace.Turn("call", session.family if session.direction == "inbound" else None, session.chat_id,
                       ts=session.started.isoformat(timespec="seconds"), prompt_version=trace.PROMPT_VERSION,
                       input=session.task if trace.CONTENT else None)
@@ -571,7 +662,7 @@ async def _finish(session: calls.CallSession, not_reached: str | None = None) ->
                  counterpart="family" if session.family else "external", not_reached=not_reached,
                  duration_min=round(minutes, 2), first_audio_s=session.first_audio_s,
                  reply_latency_s=round(statistics.median(session.reply_latency), 2) if session.reply_latency else None,
-                 prepared_intro=bool(session.warmup))
+                 prepared_intro=bool(session.warmup), events=session.stats or None)
     log.info("Anruf beendet (%s), Mitschrift: %s", not_reached or f"{minutes:.1f} min", path.name)
     if session.direction != "outbound":
         return

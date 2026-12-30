@@ -34,11 +34,15 @@ FAMILY = [m.strip() for m in os.getenv("HANS_FAMILY", "").split(";") if m.strip(
 OWNER = FAMILY[0].partition(":")[0].strip() if FAMILY else "Chef"
 
 
-def persona() -> str:
-    """hans.md mit eingesetzter Familie."""
+def persona(family: bool = True) -> str:
+    """hans.md mit eingesetzter Familie. family=False (Telefonat mit Fremden): ohne die Namen –
+    was Hans nicht weiß, kann er nicht ausplaudern."""
     if not FAMILY:
         logging.getLogger("hans.config").warning("HANS_FAMILY fehlt in der .env – Hans kennt die Familie nicht")
-    family = "\n".join(f"- {m}" for m in FAMILY) or "- (nicht hinterlegt)"
+    if family:
+        family = "\n".join(f"- {m}" for m in FAMILY) or "- (nicht hinterlegt)"
+    else:
+        family = "- In diesem Gespräch kennst du die Familie nicht mit Namen – nur, was im Auftrag steht."
     text = Path(__file__).with_name("hans.md").read_text().strip()
     return text.replace("{owner}", OWNER).replace("{family}", family)
 

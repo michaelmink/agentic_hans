@@ -34,7 +34,7 @@ from typing import Awaitable, Callable, Literal
 
 from langchain_core.runnables import RunnableConfig
 
-from agentic_hans.config import DATA_DIR, FAMILY_PHONES, OWNER, TZ, family_member
+from agentic_hans.config import DATA_DIR, FAMILY_PHONES, OWNER, TZ, family_member, phone_digits
 
 log = logging.getLogger("hans.calls")
 
@@ -63,8 +63,11 @@ class CallSession:
     details: str = ""
     chat_id: str | None = None  # wohin der Bericht geht
     family: str | None = None  # Name, wenn das Gegenüber zur Familie gehört (dann volle Tools)
+    may_book: bool = False  # bei Fremden: Kalender prüfen und einen Termin eintragen erlaubt (nur Terminaufträge)
     first_audio_s: float | None = None  # Zeit bis zur ersten Silbe nach dem Abnehmen
     reply_latency: list[float] = field(default_factory=list)  # s vom letzten Wort des Gegenübers bis Hans antwortet
+    events: list[str] = field(default_factory=list)  # technischer Ablauf mit Zeitpunkten (→ .log neben der Mitschrift)
+    stats: dict[str, int] = field(default_factory=dict)  # Zähler: Unterbrechungen, Aussetzer, Anstöße
     warmup: object | None = None  # server.Warmup: Gemini-Verbindung + Vorstellung, vorbereitet beim Klingeln
     recording: object | None = None  # audio.Recorder, solange das Gespräch läuft
     sid: str | None = None
@@ -139,7 +142,7 @@ def _rate_limited() -> bool:
     return len(_recent_calls) >= MAX_PER_DAY
 
 
-async def call_phone(number: str, task: str, details: str, config: RunnableConfig) -> str:
+async def call_phone(number: str, task: str, details: str, book_appointment: bool, config: RunnableConfig) -> str:
     """Ruft eine Telefonnummer an und führt das Gespräch selbstständig (z. B. Termin vereinbaren,
     reservieren, nachfragen). Kehrt sofort zurück; das Ergebnis kommt nach dem Gespräch als eigene Nachricht.
     Nur aufrufen, nachdem der Nutzer Nummer und Auftrag ausdrücklich bestätigt hat.
@@ -152,6 +155,8 @@ async def call_phone(number: str, task: str, details: str, config: RunnableConfi
         task: Der Auftrag in einem Satz, z. B. "Zahnarzttermin für Max zur Kontrolle vereinbaren".
         details: Alles, was am Telefon gebraucht wird: Namen, Geburtsdatum, Versicherung, Wunschzeiten,
             Personenzahl, was auf keinen Fall zugesagt werden darf usw. Leer lassen, wenn nichts weiter.
+        book_appointment: true nur, wenn am Telefon ein Termin vereinbart werden soll – nur dann kann am Telefon
+            der Kalender geprüft und der eine vereinbarte Termin eingetragen werden. Sonst false.
     """
     by_name = {n.lower(): num for n, num in FAMILY_PHONES.items()}
     if number.strip().lower() in by_name:
@@ -170,7 +175,7 @@ async def call_phone(number: str, task: str, details: str, config: RunnableConfi
         else:
             return "Anruf nicht möglich: Hans ist gerade von außen nicht erreichbar (Tunnel). Später nochmal versuchen."
     session = CallSession("outbound", to, task, details, chat_id=config["configurable"].get("thread_id"),
-                          family=family_member(to))
+                          family=family_member(to), may_book=book_appointment)
     key = new_session(session)
     from agentic_hans.tools.calls import server
 
@@ -197,19 +202,32 @@ def transcript_path(session: CallSession) -> Path:
     return CALLS_DIR / f"{session.started:%Y%m%d-%H%M%S}-{session.direction}-{session.sid or 'ohne-id'}.md"
 
 
+def call_results(call_id: str | None = None, number: str | None = None, full: int = 0) -> str:
+    """Mitschrift eines Telefonats oder Übersicht der letzten; mit number nur Telefonate mit dieser Nummer.
+    full: so viele der letzten Telefonate in der Übersicht gleich im Wortlaut anhängen."""
+    paths = sorted(CALLS_DIR.glob("*.md")) if CALLS_DIR.is_dir() else []
+    if number:
+        # Kopfzeile: „# Anruf 30.12.2026 15:39 – outbound – +49…“
+        paths = [p for p in paths
+                 if phone_digits(p.read_text().split("\n", 1)[0].rsplit(" – ", 1)[-1]) == phone_digits(number)]
+    if not paths:
+        return "Noch keine früheren Telefonate mit dieser Person." if number else "Noch keine Telefonate."
+    if call_id:
+        match = [p for p in paths if p.stem.endswith(f"-{call_id}")]
+        return match[-1].read_text() if match else f"Kein Telefonat mit call_id {call_id!r}."
+    overview = "\n".join(" – ".join(p.read_text().split("\n", 2)[:2]) + f" (call_id: {p.stem.rsplit('-', 1)[-1]})"
+                         for p in paths[-10:])
+    return "\n\n".join([overview, *(p.read_text().strip() for p in paths[-full:])]) if full else overview
+
+
 def get_call_result(call_id: str | None = None) -> str:
     """Liest Ergebnis und Mitschrift eines Telefonats, das du geführt hast.
 
     Args:
-        call_id: call_id aus call_phone. Leer = die letzten Telefonate (nur Kopfzeilen).
+        call_id: call_id aus call_phone. Leer = Übersicht der letzten Telefonate (Datum, Nummer, Auftrag, call_id) –
+            damit die passende call_id heraussuchen und für die ganze Mitschrift erneut aufrufen.
     """
-    if not CALLS_DIR.is_dir():
-        return "Noch keine Telefonate."
-    if call_id:
-        match = sorted(CALLS_DIR.glob(f"*-{call_id}.md"))
-        return match[-1].read_text() if match else f"Kein Telefonat mit call_id {call_id!r}."
-    latest = sorted(CALLS_DIR.glob("*.md"))[-10:]
-    return "\n".join(p.read_text().split("\n", 4)[0] + f" (call_id: {p.stem.rsplit('-', 1)[-1]})" for p in latest)
+    return call_results(call_id)
 
 
 call_phone.__doc__ = call_phone.__doc__.replace("{family}", ", ".join(FAMILY_PHONES) or "keine hinterlegt")

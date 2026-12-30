@@ -192,8 +192,8 @@ async def _deliver(r: dict, text: str) -> None:
 
             if calls.available():
                 result = await calls.call_phone(
-                    name, f"{name} an einen Termin erinnern", text.replace("*", ""),
-                    {"configurable": {"thread_id": None}},  # Bericht nirgendwohin, die Erinnerung ist der Zweck
+                    name, f"{name} an einen Termin erinnern", text.replace("*", ""), book_appointment=False,
+                    config={"configurable": {"thread_id": None}},  # Bericht nirgendwohin, die Erinnerung ist der Zweck
                 )
                 if "läuft" in result:
                     continue

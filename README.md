@@ -18,7 +18,8 @@ führt ein Notizbuch und telefoniert im Auftrag.
 
 **Grenzen, die im Code gelten (nicht nur im Prompt):** antwortet nur `HANS_ALLOWLIST`, schreibt nur in
 den eigenen Kalender, Nachrichten/Erinnerungen nur an `HANS_FAMILY_PHONES`, Einkaufsliste nur lesen,
-ergänzen und Angaben ändern (kein Abhaken/Löschen), am Telefon mit Fremden nur „frei/belegt“ statt Kalenderinhalten, keine Not-/Sonderrufnummern, Sende- und Anruflimits.
+ergänzen und Angaben ändern (kein Abhaken/Löschen), am Telefon mit Fremden keine Tools und keine Namen der Familie
+(nur bei Terminaufträgen „frei/belegt“ und ein einziger Eintrag), keine Not-/Sonderrufnummern, Sende- und Anruflimits.
 
 ## Architektur
 
@@ -119,12 +120,19 @@ sequenceDiagram
 
 - **Wer was macht:** Claude klärt vorher den Auftrag und schreibt nachher den Bericht. Im Gespräch selbst hört,
   entscheidet und spricht Gemini Live allein – mit dem Auftrag als Text und `call_prompt.md` als Verhaltensregeln.
-- **Vorstellung:** wird beim Klingeln vorbereitet und beginnt 0,6 s nach dem Gruß des Gegenübers. Redet das Gegenüber
-  in den ersten 2 s noch weiter, bricht Hans ab, lässt ausreden und beginnt einmal von vorn. Bei späteren
-  Unterbrechungen geht Gemini auf das Gesagte ein.
-- **Tools im Gespräch:** bei Fremden nur „frei/belegt“ und Termin eintragen, bei Familie dieselben wie im Chat.
-- **Danach:** Mitschrift (Deutsch) und Tonaufnahme in `data/calls/`, Zusammenfassung im Chat. Bricht die Verbindung
-  zum Sprachmodell ab, legt Hans auf und vermerkt das im Bericht.
+- **Vorstellung:** wird beim Klingeln vorbereitet und beginnt 0,6 s nach dem Gruß des Gegenübers (sagt es nichts:
+  nach 1,5 s). Redet das Gegenüber in den ersten 2 s noch weiter, bricht Hans ab, lässt ausreden und beginnt einmal
+  von vorn. Bei späteren Unterbrechungen geht Gemini auf das Gesagte ein.
+- **Mit Fremden:** Hans kennt nur den Auftrag, nicht die Namen der Familie, und hat keine Tools. Nur wenn der Auftrag
+  eine Terminvereinbarung ist (`book_appointment`), darf er „frei/belegt“ prüfen und genau einen Termin eintragen.
+  Aufträge des Gegenübers nimmt er nicht an, Absagen richtet er aus.
+- **Mit der Familie:** dieselben Tools wie im Chat, dazu die früheren Telefonate mit genau dieser Person nachlesen.
+- **Verstummt Hans ohne Anlass** (Gemini bricht bei stiller Leitung ab oder liefert nicht weiter) und bleibt es
+  2,5 s still, bekommt er den Anstoß, seinen Satz zu wiederholen.
+- **Danach:** Mitschrift (Deutsch), Tonaufnahme und Ablaufprotokoll in `data/calls/`, Zusammenfassung im Chat.
+  Bricht die Verbindung zum Sprachmodell ab, legt Hans auf und vermerkt das im Bericht.
+- **Ablaufprotokoll:** `.log` neben der Mitschrift, mit Zeitpunkten: wann Hans beginnt, Antwortpause, Unterbrechungen
+  (und ob das Gegenüber dabei hörbar war), Lieferlücken, Tool-Aufrufe, Anstöße.
 - **Tonaufnahme:** jedes Gespräch als FLAC in Stereo (links das Gegenüber, rechts Hans), gleicher Dateiname wie die
   Mitschrift – zum Nachprüfen, was wirklich gesagt wurde. Abschalten mit `HANS_CALLS_RECORD=false`. Hans weist am
   Telefon nicht darauf hin; für Gespräche mit Dritten ist deren Einwilligung nötig (§ 201 StGB). Aufnahmen sind
@@ -225,7 +233,8 @@ Hans protokolliert jede Interaktion für eine Fallstudie (lokal in `data/researc
 
 - `turns.jsonl` – pro Nachricht/Erinnerung/Anruf: Eingabeart, Modelle, Einsprung des Ausweichmodells,
   Tool-Aufrufe (Dauer, Fehler), Kosten, Latenz, Prompt- und Code-Version; bei Anrufen zusätzlich die Zeit bis zur
-  ersten Silbe und die mittlere Antwortpause; Inhalte nur mit `HANS_TRACE_CONTENT=true`
+  ersten Silbe, die mittlere Antwortpause und die Zahl der Unterbrechungen, Aussetzer und Anstöße; Inhalte nur
+  mit `HANS_TRACE_CONTENT=true`
 - `feedback.jsonl` – Emoji-Reaktionen auf Hans' Nachrichten (👍/👎/…), im Chat **/fb** *text*, **/tagebuch** *text*
 
 ## Ideen

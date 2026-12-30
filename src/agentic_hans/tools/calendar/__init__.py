@@ -279,7 +279,9 @@ def _writable_id() -> str:
 
 def _when(value: str) -> dict:
     """'YYYY-MM-DD' → ganztägig, 'YYYY-MM-DDTHH:MM' (oder mit Leerzeichen) → mit Uhrzeit."""
-    value = value.strip().replace(" ", "T")
+    # ein angehängtes „Z“ kommt von Sprachmodellen aus Gewohnheit und meint Ortszeit, nicht Weltzeit –
+    # wörtlich genommen läge der Termin eine oder zwei Stunden daneben
+    value = value.strip().replace(" ", "T").removesuffix("Z")
     if "T" not in value:
         return {"date": date.fromisoformat(value).isoformat()}
     dt = datetime.fromisoformat(value)
