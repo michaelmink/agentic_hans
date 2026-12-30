@@ -138,7 +138,8 @@ sequenceDiagram
 |---|---|---|
 | Claude Sonnet 5.6 | Denken, Tool-Auswahl, Antworten, Anrufberichte (fester Prompt per Prompt-Caching) | `HANS_MODEL` (Fallbacks kommagetrennt) |
 | Claude Haiku 5.5 | erster Fallback | `HANS_MODEL` |
-| Gemini 3.5 Flash-Lite | letzter Fallback (anderer Anbieter), Transkription, semantische Suche | `HANS_MODEL`, `HANS_TRANSCRIBE`, `HANS_SEARCH_MODEL` |
+| Gemini 3.5 Flash-Lite | letzter Fallback (anderer Anbieter), semantische Suche | `HANS_MODEL`, `HANS_SEARCH_MODEL` |
+| Gemini Transcribe 1 | Sprachnachricht → Text, mit den Namen aus `HANS_FAMILY` als Wortliste | `HANS_TRANSCRIBE` |
 | Gemini 3.8 Flash TTS | Sprachantworten (OGG/Opus) | `HANS_TTS`, `HANS_TTS_VOICE` |
 | Gemini Live 1 | Telefongespräche (Audio ⇄ Audio) | `HANS_CALLS_MODEL`, `HANS_TTS_VOICE` |
 

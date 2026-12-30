@@ -38,6 +38,7 @@ PRICES: dict[str, dict[str, float]] = {
     "gemini-3.8-flash-tts": {"in": 0.50, "out_audio": 9.00},  # ab 01.01.2027: 1,00 / 18,00
     "gemini-3.1-flash-live-preview": {"in": 0.75, "in_audio": 3.00, "out": 4.50, "out_audio": 12.00},
     "gemini-live-1": {"in": 0.75, "in_audio": 3.00, "out": 4.50, "out_audio": 12.00},
+    "gemini-transcribe-1": {"in": 1.25, "in_audio": 1.25, "out": 7.50},
 }
 
 _lock = threading.Lock()
@@ -105,6 +106,17 @@ def record_gemini(purpose: str, model: str, usage: Any) -> None:
         tokens = {"in": usage.prompt_token_count or 0,
                   "out": getattr(usage, "candidates_token_count", None) or getattr(usage, "response_token_count", 0) or 0}
     tokens["out"] = tokens.get("out", 0) + (getattr(usage, "thoughts_token_count", None) or 0)
+    record(purpose, model, tokens)
+
+
+def record_interaction(purpose: str, model: str, usage: Any) -> None:
+    """usage aus der Interactions-Schnittstelle des google-genai-SDK erfassen (z. B. gemini-transcribe-1)."""
+    if usage is None:
+        return
+    tokens = {"out": usage.total_output_tokens or 0}
+    for m in usage.input_tokens_by_modality or []:
+        key = "in_audio" if str(m.modality).lower().endswith("audio") else "in"
+        tokens[key] = tokens.get(key, 0) + (m.tokens or 0)
     record(purpose, model, tokens)
 
 

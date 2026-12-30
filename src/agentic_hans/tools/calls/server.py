@@ -25,7 +25,7 @@ from google.genai import types
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from agentic_hans import llm, tools as hans_tools, trace, usage
-from agentic_hans.config import TZ, WEEKDAYS, family_member, persona
+from agentic_hans.config import TZ, VOCABULARY, WEEKDAYS, family_member, persona
 from agentic_hans.tools import calls
 from agentic_hans.tools.calls import audio
 
@@ -48,8 +48,9 @@ VOICE_MIN_FRAMES = 6  # erst ab 120 ms Ton ist es Sprache – nicht das Knacken 
 # Wann Gemini das Gegenüber für fertig hält. Mit HIGH fiel Hans bei 0,6 s Denkpause mitten im Satz ins Wort, wurde
 # gleich wieder unterbrochen und wirkte gehetzt; LOW wartet ab und antwortet nur ~0,1–0,2 s später.
 END_SENSITIVITY, END_OF_SPEECH_MS = types.EndSensitivity.END_SENSITIVITY_LOW, 500
-# Mitschrift: ohne Sprachangabe rät die Erkennung bei kurzen Äußerungen oft falsch („Alô“, „Hello“ statt „Hallo“)
-TRANSCRIPTION = types.AudioTranscriptionConfig(language_codes=["de-DE"], custom_vocabulary=["Hans"])
+# Mitschrift: ohne Sprachangabe rät die Erkennung bei kurzen Äußerungen oft falsch („Alô“, „Hello“ statt „Hallo“);
+# die Wortliste (Hans, Namen der Familie) hilft bei Eigennamen
+TRANSCRIPTION = types.AudioTranscriptionConfig(language_codes=["de-DE"], custom_vocabulary=VOCABULARY)
 HANG_UP = types.FunctionDeclaration(
     name="hang_up",
     description="Legt auf. Erst aufrufen, nachdem du dich verabschiedet hast.",

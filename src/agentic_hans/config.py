@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -48,6 +49,14 @@ FAMILY_PHONES = {
     for name, _, num in (p.partition("=") for p in os.getenv("HANS_FAMILY_PHONES", "").split(","))
     if name.strip() and num.strip()
 }
+
+
+# Eigennamen als Wortliste für die Spracherkennung („Name3 und Name4: die Kinder“ → Name3, Name4)
+VOCABULARY = list(dict.fromkeys([
+    "Hans",
+    *(n.strip() for m in FAMILY for n in re.split(r",|&|\bund\b", m.partition(":")[0]) if n.strip()),
+    *FAMILY_PHONES,
+]))
 
 
 def family_member(*numbers: str | None) -> str | None:
